@@ -1,0 +1,444 @@
+// Kaze selfhost: Stage 1 compiler CLI (lexer, parser, sema, codegen, gcc link).
+
+use "ast.kz"
+use "lexer.kz"
+use "parser.kz"
+use "sema.kz"
+use "codegen.kz"
+use "cpp.kz"
+use "cparse.kz"
+use "cquery.kz"
+
+pack Loader {
+    visited: map[str, bool]
+    cincs: [CIncludeDecl]
+    packs: [PackDef]
+    externs: [ExternDef]
+    fns: [FnDef]
+    globals: [GlobDef]
+}
+
+pack BuildOpts {
+    dirs: [str]
+    defines: [str]
+}
+
+loader_new() Loader {
+    return Loader { visited: {}, cincs: [], packs: [], externs: [], fns: [], globals: [] }
+}
+
+path_dirname(path: str) str {
+    if path == "/" {
+        return "/"
+    }
+    i = len(path) - 1
+    while i >= 0 {
+        if char_at(path, i) == "/" {
+            if i == 0 {
+                return "/"
+            }
+            return substr(path, 0, i)
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+path_normalize(path: str) str {
+    abs = starts_with(path, "/")
+    parts = split(path, "/")
+    stack: [str] = []
+    for part in parts {
+        if part == "" or part == "." {
+            continue
+        } else if part == ".." {
+            if len(stack) > 0 and stack[len(stack) - 1] != ".." {
+                pop(stack)
+            } else if not abs {
+                push(stack, "..")
+            }
+        } else {
+            push(stack, part)
+        }
+    }
+    result = ""
+    for part in stack {
+        if result == "" {
+            result = part
+        } else {
+            result = result + "/" + part
+        }
+    }
+    if abs {
+        return "/" + result
+    }
+    if result == "" {
+        return "."
+    }
+    return result
+}
+
+path_join(base: str, child: str) str {
+    if starts_with(child, "/") {
+        return child
+    }
+    if base == "" {
+        return child
+    }
+    if base == "/" {
+        return "/" + child
+    }
+    return base + "/" + child
+}
+
+load_file(loader: Loader, path: str, origin_file: str, origin_line: int, origin_col: int) {
+    if not file_exists(path) or exec_code("test -r " + shell_quote(path)) != 0 {
+        if origin_file == "" {
+            eprint("kaze1: cannot read file '" + path + "'")
+        } else {
+            eprint(origin_file + ":" + to_str(origin_line) + ":" + to_str(origin_col) + ": cannot read used file '" + path + "'")
+        }
+        exit(1)
+    }
+    norm = trim(exec("realpath -- " + shell_quote(path)))
+    if norm == "" {
+        norm = path_normalize(path)
+    }
+    if has(loader.visited, norm) {
+        return
+    }
+    loader.visited[norm] = true
+
+    source = read_file(norm)
+    lx = lex_new(source, norm)
+    lex_run(lx)
+    parser = parser_new(lx.tokens, norm)
+    parsed = parse_program(parser)
+
+    base = path_dirname(norm)
+    for u in parsed.uses {
+        target = path_join(base, u.path)
+        load_file(loader, target, norm, u.line, u.col)
+    }
+    for ci in parsed.cincs {
+        c = ci
+        if origin_file == "" {
+            // プログラムの入口はエラー表示上 main.kz として扱う。
+            c.file = "main.kz"
+        }
+        push(loader.cincs, c)
+    }
+    for pk in parsed.packs {
+        push(loader.packs, pk)
+    }
+    for ex in parsed.externs {
+        push(loader.externs, ex)
+    }
+    for fn in parsed.fns {
+        push(loader.fns, fn)
+    }
+    for glob in parsed.globals {
+        push(loader.globals, glob)
+    }
+}
+
+display_escape(text: str) str {
+    result = replace(text, "\\", "\\\\")
+    result = replace(result, "\n", "\\n")
+    result = replace(result, "\t", "\\t")
+    result = replace(result, "\r", "\\r")
+    return result
+}
+
+dump_tokens(input: str) {
+    source = read_file(input)
+    lx = lex_new(source, input)
+    lex_run(lx)
+    for tok in lx.tokens {
+        print(tok.kind + " " + display_escape(tok.text))
+    }
+}
+
+pack_summary(pk: PackDef) str {
+    result = "pack " + pk.name + " ("
+    i = 0
+    for f in pk.fields {
+        if i > 0 {
+            result = result + ", "
+        }
+        result = result + f.name + ":" + f.ty.text
+        i = i + 1
+    }
+    return result + ")"
+}
+
+fn_summary(fn: FnDef) str {
+    result = "fn " + fn.name + "("
+    i = 0
+    for param in fn.params {
+        if i > 0 {
+            result = result + ", "
+        }
+        result = result + param.name + ":" + param.ty.text
+        i = i + 1
+    }
+    return result + ") " + fn.ret.text
+}
+
+dump_ast(input: str) {
+    loader = loader_new()
+    load_file(loader, input, "", 0, 0)
+    for pk in loader.packs {
+        print(pack_summary(pk))
+    }
+    for fn in loader.fns {
+        print(fn_summary(fn))
+    }
+}
+
+load_program(input: str) Loader {
+    loader = loader_new()
+    load_file(loader, input, "", 0, 0)
+    return loader
+}
+
+shell_quote(text: str) str {
+    return "'" + replace(text, "'", "'\\''") + "'"
+}
+
+compile_asm(input: str, dirs: [str], defines: [str]) str {
+    loader = load_program(input)
+    loader = cquery_fold(loader, dirs, defines)
+    sema_analyze(loader.packs, loader.externs, loader.fns, loader.globals, input)
+    return cg_generate(loader.packs, loader.externs, loader.fns, loader.globals)
+}
+
+emit_asm(input: str, dirs: [str], defines: [str]) {
+    asm = compile_asm(input, dirs, defines)
+    print(asm)
+}
+
+runtime_path() str {
+    path = env("KAZE_RUNTIME_C")
+    if path == "" {
+        path = "src/runtime.c"
+    }
+    if not file_exists(path) {
+        eprint("kaze1: cannot read runtime C file '" + path + "'")
+        exit(1)
+    }
+    return path
+}
+
+split_whitespace(text: str) [str] {
+    normalized = replace(text, "\n", " ")
+    normalized = replace(normalized, "\t", " ")
+    normalized = replace(normalized, "\r", " ")
+    parts = split(normalized, " ")
+    result: [str] = []
+    for part in parts {
+        if part != "" {
+            push(result, part)
+        }
+    }
+    return result
+}
+
+pkg_config_flags(pkg: str) [str] {
+    cmd = "pkg-config --cflags --libs " + shell_quote(pkg)
+    tmp = trim(exec("mktemp /tmp/kaze1_pkg_XXXXXX"))
+    status = exec_code(cmd + " > " + shell_quote(tmp) + " 2>&1")
+    output = read_file(tmp)
+    exec_code("rm -f " + shell_quote(tmp))
+    if status != 0 {
+        eprint("kaze1: pkg-config failed for '" + pkg + "'")
+        detail = trim(output)
+        if detail != "" {
+            eprint(detail)
+        }
+        exit(1)
+    }
+    return split_whitespace(output)
+}
+
+compile_to(input: str, output: str, libs: [str], cfiles: [str], pkgflags: [str], opts: BuildOpts) {
+    asm = compile_asm(input, opts.dirs, opts.defines)
+    runtime = runtime_path()
+    tmp = trim(exec("mktemp /tmp/kaze1_XXXXXX.s"))
+    write_file(tmp, asm)
+    cmd = "gcc -O2 " + shell_quote(tmp) + " " + shell_quote(runtime)
+    for cfile in cfiles {
+        cmd = cmd + " " + shell_quote(cfile)
+    }
+    for flag in pkgflags {
+        cmd = cmd + " " + shell_quote(flag)
+    }
+    for lib in libs {
+        cmd = cmd + " -l" + shell_quote(lib)
+    }
+    cmd = cmd + " -o " + shell_quote(output)
+    status = exec_code(cmd)
+    exec_code("rm -f " + shell_quote(tmp))
+    if status != 0 {
+        eprint("kaze1: gcc failed with status " + to_str(status))
+        exit(1)
+    }
+}
+
+main() {
+    a = args()
+    if len(a) < 2 {
+        eprint("usage: kaze1 <input> [--preprocess | --layout --queries <file> | --emit-asm | --dump-tokens | --dump-ast] [-o <output>] [-I <dir>] [-D <def>] [-l <lib>] [--c-file <path.c>] [--pkg-config <pkg>]")
+        exit(1)
+    }
+
+    input = a[1]
+    start = 2
+    preprocess_first = false
+    if a[1] == "--preprocess" {
+        preprocess_first = true
+        if len(a) < 3 {
+            eprint("kaze1: missing input file after '--preprocess'")
+            exit(1)
+        }
+        input = a[2]
+        start = 3
+    }
+    layout_first = false
+    if a[1] == "--layout" {
+        layout_first = true
+        if len(a) < 3 {
+            eprint("kaze1: missing input file after '--layout'")
+            exit(1)
+        }
+        input = a[2]
+        start = 3
+    }
+    if not file_exists(input) {
+        eprint("kaze1: cannot read file '" + input + "'")
+        exit(1)
+    }
+
+    mode = ""
+    if preprocess_first {
+        mode = "preprocess"
+    }
+    if layout_first {
+        mode = "layout"
+    }
+    output = "a.out"
+    output_set = false
+    libs: [str] = []
+    cfiles: [str] = []
+    pkgs: [str] = []
+    include_dirs: [str] = []
+    defines: [str] = []
+    queries_path = ""
+    queries_set = false
+
+    i = start
+    while i < len(a) {
+        opt = a[i]
+        if opt == "--dump-tokens" {
+            mode = "tokens"
+            i = i + 1
+        } else if opt == "--dump-ast" {
+            mode = "ast"
+            i = i + 1
+        } else if opt == "--emit-asm" {
+            mode = "emit"
+            i = i + 1
+        } else if opt == "--preprocess" {
+            mode = "preprocess"
+            i = i + 1
+        } else if opt == "--layout" {
+            mode = "layout"
+            i = i + 1
+        } else if opt == "--queries" {
+            if i + 1 >= len(a) {
+                eprint("kaze1: missing queries file after '--queries'")
+                exit(1)
+            }
+            queries_path = a[i + 1]
+            queries_set = true
+            i = i + 2
+        } else if opt == "-I" {
+            if i + 1 >= len(a) {
+                eprint("kaze1: missing directory after '-I'")
+                exit(1)
+            }
+            push(include_dirs, a[i + 1])
+            i = i + 2
+        } else if opt == "-D" {
+            if i + 1 >= len(a) {
+                eprint("kaze1: missing definition after '-D'")
+                exit(1)
+            }
+            push(defines, a[i + 1])
+            i = i + 2
+        } else if opt == "-o" {
+            if i + 1 >= len(a) {
+                eprint("kaze1: missing output path after '-o'")
+                exit(1)
+            }
+            output = a[i + 1]
+            output_set = true
+            i = i + 2
+        } else if opt == "-l" {
+            if i + 1 >= len(a) {
+                eprint("kaze1: missing library name after '-l'")
+                exit(1)
+            }
+            push(libs, a[i + 1])
+            i = i + 2
+        } else if opt == "--c-file" {
+            if i + 1 >= len(a) {
+                eprint("kaze1: missing path after '--c-file'")
+                exit(1)
+            }
+            push(cfiles, a[i + 1])
+            i = i + 2
+        } else if opt == "--pkg-config" {
+            if i + 1 >= len(a) {
+                eprint("kaze1: missing package name after '--pkg-config'")
+                exit(1)
+            }
+            push(pkgs, a[i + 1])
+            i = i + 2
+        } else {
+            eprint("kaze1: unknown option '" + opt + "'")
+            exit(1)
+        }
+    }
+
+    if queries_set and mode != "layout" {
+        eprint("kaze1: '--queries' requires '--layout'")
+        exit(1)
+    }
+    if mode == "layout" {
+        if not queries_set {
+            eprint("kaze1: '--layout' requires '--queries <file>'")
+            exit(1)
+        }
+        cparse_main(input, include_dirs, defines, queries_path)
+    } else if mode == "preprocess" {
+        if not output_set {
+            output = ""
+        }
+        cpp_main(input, include_dirs, defines, output)
+    } else if mode == "tokens" {
+        dump_tokens(input)
+    } else if mode == "ast" {
+        dump_ast(input)
+    } else if mode == "emit" {
+        emit_asm(input, include_dirs, defines)
+    } else {
+        pkgflags: [str] = []
+        for pkg in pkgs {
+            for flag in pkg_config_flags(pkg) {
+                push(pkgflags, flag)
+            }
+        }
+        compile_to(input, output, libs, cfiles, pkgflags, BuildOpts { dirs: include_dirs, defines: defines })
+    }
+}

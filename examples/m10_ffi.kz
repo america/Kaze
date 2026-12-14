@@ -1,0 +1,28 @@
+// M10 sample: C FFI (extern), raw pointers (ptr / null) and bitwise operators
+// libc の関数を extern 宣言で直接呼び出します。
+
+extern "strlen" c_strlen(s: str) int
+extern "malloc" c_malloc(n: int) ptr
+extern "free" c_free(p: ptr)
+
+main() {
+    // C 関数の直接呼び出し（strlen の戻り値 = バイト長）
+    print(c_strlen("hello kaze"))
+
+    // malloc で確保したポインタを ptr として受け取り、free で解放
+    buf = c_malloc(32)
+    print(buf != null)
+    if buf != null {
+        c_free(buf)
+    }
+
+    // ビット演算（& | ^ << >>）と比較演算より高い優先順位
+    flags = 1 | 4 | 8
+    print(flags & 4 == 4)
+    print(1 << 4)
+    print(32 >> 2)
+
+    // null と ptr の等価比較
+    p = null
+    print(p == null)
+}

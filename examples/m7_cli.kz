@@ -1,0 +1,32 @@
+// M7: CLI 引数・環境変数・ファイル I/O・外部コマンド・文字列ユーティリティのサンプル
+// 使い方: ./m7_cli <ファイル> [キーワード]
+main() {
+    a = args()
+    if len(a) < 2 {
+        eprint("usage: " + a[0] + " <file> [keyword]")
+        exit(2)
+    }
+
+    path = a[1]
+    if not file_exists(path) {
+        eprint("no such file: " + path)
+        exit(1)
+    }
+
+    keyword = ""
+    if len(a) >= 3 {
+        keyword = a[2]
+    }
+
+    matches = 0
+    for line in read_lines(path) {
+        if keyword == "" or contains(line, keyword) {
+            print(trim(line))
+            matches = matches + 1
+        }
+    }
+    eprint("matched " + to_str(matches) + " line(s)")
+
+    os = trim(exec("uname -s"))
+    print("os: " + os)
+}

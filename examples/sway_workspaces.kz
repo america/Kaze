@@ -1,0 +1,58 @@
+// Sway workspace inspector & switcher written in Kaze
+pack Workspace {
+    name: str
+    output: str
+    focused: bool
+    repr: str
+}
+
+parse_workspace(raw: str) Workspace {
+    name = json_get(raw, "name")
+    output = json_get(raw, "output")
+    focused = json_get(raw, "focused") == "true"
+    repr = ""
+    if json_has(raw, "representation") {
+        repr = json_get(raw, "representation")
+    }
+    return Workspace {
+        name: name,
+        output: output,
+        focused: focused,
+        repr: repr
+    }
+}
+
+list_workspaces() {
+    raw_json = exec("swaymsg -r -t get_workspaces")
+    items = json_array(raw_json)
+    ws_list: [Workspace] = []
+    for item in items {
+        push(ws_list, parse_workspace(item))
+    }
+
+    print("Sway Workspaces (" + to_str(len(ws_list)) + "):")
+    for ws in ws_list {
+        mark = " "
+        if ws.focused {
+            mark = "*"
+        }
+        line = " " + mark + " [" + ws.name + "] " + ws.output
+        if ws.repr != "" {
+            line = line + "  " + ws.repr
+        }
+        print(line)
+    }
+}
+
+main() {
+    a = args()
+    if len(a) >= 3 and a[1] == "--focus" {
+        code = exec_code("swaymsg workspace " + a[2] + " >/dev/null")
+        if code != 0 {
+            eprint("failed to switch workspace: " + a[2])
+            exit(code)
+        }
+        return
+    }
+    list_workspaces()
+}

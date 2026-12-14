@@ -1,0 +1,411 @@
+// Kaze selfhost: lexer for the full M1-M8 surface syntax (M9a).
+
+pack Lexer {
+    source: str
+    file: str
+    length: int
+    pos: int
+    line: int
+    col: int
+    paren: int
+    bracket: int
+    tokens: [Token]
+}
+
+lex_new(source: str, file: str) Lexer {
+    return Lexer {
+        source: source,
+        file: file,
+        length: len(source),
+        pos: 0,
+        line: 1,
+        col: 1,
+        paren: 0,
+        bracket: 0,
+        tokens: []
+    }
+}
+
+lex_advance(lx: Lexer) {
+    lx.pos = lx.pos + 1
+    lx.col = lx.col + 1
+}
+
+lex_push(lx: Lexer, kind: str, text: str, line: int, col: int) {
+    push(lx.tokens, Token { kind: kind, text: text, line: line, col: col })
+}
+
+lex_fail(lx: Lexer, line: int, col: int, message: str) {
+    eprint(lx.file + ":" + to_str(line) + ":" + to_str(col) + ": " + message)
+    exit(1)
+}
+
+lex_is_digit(ch: str) bool {
+    return contains("0123456789", ch)
+}
+
+lex_is_ident_start(ch: str) bool {
+    return contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", ch)
+}
+
+lex_is_ident_continue(ch: str) bool {
+    if lex_is_ident_start(ch) {
+        return true
+    }
+    return lex_is_digit(ch)
+}
+
+lex_keyword_kind(word: str) str {
+    if word == "int" {
+        return "KW_INT"
+    } else if word == "float" {
+        return "KW_FLOAT"
+    } else if word == "ptr" {
+        return "KW_PTR"
+    } else if word == "null" {
+        return "KW_NULL"
+    } else if word == "extern" {
+        return "KW_EXTERN"
+    } else if word == "cinclude" {
+        return "KW_CINCLUDE"
+    } else if word == "fn_ptr" {
+        return "KW_FN_PTR"
+    } else if word == "to_float" {
+        return "KW_TO_FLOAT"
+    } else if word == "free_list" {
+        return "KW_FREE_LIST"
+    } else if word == "free_map" {
+        return "KW_FREE_MAP"
+    } else if word == "free_pack" {
+        return "KW_FREE_PACK"
+    } else if word == "str" {
+        return "KW_STR"
+    } else if word == "bool" {
+        return "KW_BOOL"
+    } else if word == "true" {
+        return "KW_TRUE"
+    } else if word == "false" {
+        return "KW_FALSE"
+    } else if word == "if" {
+        return "KW_IF"
+    } else if word == "else" {
+        return "KW_ELSE"
+    } else if word == "while" {
+        return "KW_WHILE"
+    } else if word == "return" {
+        return "KW_RETURN"
+    } else if word == "and" {
+        return "KW_AND"
+    } else if word == "or" {
+        return "KW_OR"
+    } else if word == "not" {
+        return "KW_NOT"
+    } else if word == "print" {
+        return "KW_PRINT"
+    } else if word == "len" {
+        return "KW_LEN"
+    } else if word == "contains" {
+        return "KW_CONTAINS"
+    } else if word == "to_str" {
+        return "KW_TO_STR"
+    } else if word == "for" {
+        return "KW_FOR"
+    } else if word == "in" {
+        return "KW_IN"
+    } else if word == "break" {
+        return "KW_BREAK"
+    } else if word == "continue" {
+        return "KW_CONTINUE"
+    } else if word == "map" {
+        return "KW_MAP"
+    } else if word == "push" {
+        return "KW_PUSH"
+    } else if word == "pop" {
+        return "KW_POP"
+    } else if word == "has" {
+        return "KW_HAS"
+    } else if word == "keys" {
+        return "KW_KEYS"
+    } else if word == "split" {
+        return "KW_SPLIT"
+    } else if word == "range" {
+        return "KW_RANGE"
+    } else if word == "args" {
+        return "KW_ARGS"
+    } else if word == "env" {
+        return "KW_ENV"
+    } else if word == "exit" {
+        return "KW_EXIT"
+    } else if word == "read_file" {
+        return "KW_READ_FILE"
+    } else if word == "write_file" {
+        return "KW_WRITE_FILE"
+    } else if word == "file_exists" {
+        return "KW_FILE_EXISTS"
+    } else if word == "read_lines" {
+        return "KW_READ_LINES"
+    } else if word == "read_stdin" {
+        return "KW_READ_STDIN"
+    } else if word == "eprint" {
+        return "KW_EPRINT"
+    } else if word == "exec" {
+        return "KW_EXEC"
+    } else if word == "exec_code" {
+        return "KW_EXEC_CODE"
+    } else if word == "trim" {
+        return "KW_TRIM"
+    } else if word == "starts_with" {
+        return "KW_STARTS_WITH"
+    } else if word == "ends_with" {
+        return "KW_ENDS_WITH"
+    } else if word == "replace" {
+        return "KW_REPLACE"
+    } else if word == "to_int" {
+        return "KW_TO_INT"
+    } else if word == "pack" {
+        return "KW_PACK"
+    } else if word == "use" {
+        return "KW_USE"
+    } else if word == "json_get" {
+        return "KW_JSON_GET"
+    } else if word == "json_has" {
+        return "KW_JSON_HAS"
+    } else if word == "json_array" {
+        return "KW_JSON_ARRAY"
+    } else if word == "json_encode_map" {
+        return "KW_JSON_ENCODE_MAP"
+    } else if word == "char_at" {
+        return "KW_CHAR_AT"
+    } else if word == "substr" {
+        return "KW_SUBSTR"
+    } else if word == "load_i32" {
+        return "KW_LOAD_I32"
+    } else if word == "load_i64" {
+        return "KW_LOAD_I64"
+    } else if word == "load_ptr" {
+        return "KW_LOAD_PTR"
+    } else if word == "load_u8" {
+        return "KW_LOAD_U8"
+    } else if word == "load_f64" {
+        return "KW_LOAD_F64"
+    } else if word == "store_i32" {
+        return "KW_STORE_I32"
+    } else if word == "store_i64" {
+        return "KW_STORE_I64"
+    } else if word == "store_ptr" {
+        return "KW_STORE_PTR"
+    } else if word == "store_u8" {
+        return "KW_STORE_U8"
+    } else if word == "store_f64" {
+        return "KW_STORE_F64"
+    } else if word == "ptr_add" {
+        return "KW_PTR_ADD"
+    } else if word == "to_ptr" {
+        return "KW_TO_PTR"
+    }
+    return "IDENT"
+}
+
+lex_number(lx: Lexer) {
+    start_line = lx.line
+    start_col = lx.col
+    text = ""
+    while lx.pos < lx.length and lex_is_digit(char_at(lx.source, lx.pos)) {
+        text = text + char_at(lx.source, lx.pos)
+        lex_advance(lx)
+    }
+    if lx.pos + 1 < lx.length and char_at(lx.source, lx.pos) == "." and lex_is_digit(char_at(lx.source, lx.pos + 1)) {
+        text = text + "."
+        lex_advance(lx)
+        while lx.pos < lx.length and lex_is_digit(char_at(lx.source, lx.pos)) {
+            text = text + char_at(lx.source, lx.pos)
+            lex_advance(lx)
+        }
+        lex_push(lx, "FLOAT", text, start_line, start_col)
+        return
+    }
+    lex_push(lx, "INT", text, start_line, start_col)
+}
+
+lex_ident(lx: Lexer) {
+    start_line = lx.line
+    start_col = lx.col
+    text = ""
+    while lx.pos < lx.length and lex_is_ident_continue(char_at(lx.source, lx.pos)) {
+        text = text + char_at(lx.source, lx.pos)
+        lex_advance(lx)
+    }
+    lex_push(lx, lex_keyword_kind(text), text, start_line, start_col)
+}
+
+lex_string(lx: Lexer) {
+    start_line = lx.line
+    start_col = lx.col
+    lex_advance(lx)
+    value = ""
+    while true {
+        if lx.pos >= lx.length {
+            lex_fail(lx, start_line, start_col, "unterminated string literal")
+        }
+        ch = char_at(lx.source, lx.pos)
+        if ch == "\n" {
+            lex_fail(lx, start_line, start_col, "unterminated string literal")
+        }
+        if ch == "\"" {
+            lex_advance(lx)
+            break
+        }
+        if ch == "\\" {
+            if lx.pos + 1 >= lx.length {
+                lex_fail(lx, start_line, start_col, "unterminated string literal")
+            }
+            esc = char_at(lx.source, lx.pos + 1)
+            if esc == "\"" {
+                value = value + "\""
+            } else if esc == "\\" {
+                value = value + "\\"
+            } else if esc == "n" {
+                value = value + "\n"
+            } else if esc == "t" {
+                value = value + "\t"
+            } else if esc == "r" {
+                value = value + "\r"
+            } else {
+                lex_fail(lx, lx.line, lx.col, "unknown escape sequence")
+            }
+            lex_advance(lx)
+            lex_advance(lx)
+        } else {
+            value = value + ch
+            lex_advance(lx)
+        }
+    }
+    lex_push(lx, "STR", value, start_line, start_col)
+}
+
+lex_single(lx: Lexer, kind: str, text: str, line: int, col: int) {
+    lex_advance(lx)
+    lex_push(lx, kind, text, line, col)
+}
+
+lex_two(lx: Lexer, kind: str, text: str, line: int, col: int) {
+    lex_advance(lx)
+    lex_advance(lx)
+    lex_push(lx, kind, text, line, col)
+}
+
+lex_one(lx: Lexer) {
+    ch = char_at(lx.source, lx.pos)
+    start_line = lx.line
+    start_col = lx.col
+
+    if ch == "+" {
+        lex_single(lx, "PLUS", "+", start_line, start_col)
+    } else if ch == "-" {
+        lex_single(lx, "MINUS", "-", start_line, start_col)
+    } else if ch == "*" {
+        lex_single(lx, "STAR", "*", start_line, start_col)
+    } else if ch == "/" {
+        lex_single(lx, "SLASH", "/", start_line, start_col)
+    } else if ch == "%" {
+        lex_single(lx, "PERCENT", "%", start_line, start_col)
+    } else if ch == "=" {
+        if lx.pos + 1 < lx.length and char_at(lx.source, lx.pos + 1) == "=" {
+            lex_two(lx, "EQEQ", "==", start_line, start_col)
+        } else {
+            lex_single(lx, "EQ", "=", start_line, start_col)
+        }
+    } else if ch == "!" {
+        if lx.pos + 1 < lx.length and char_at(lx.source, lx.pos + 1) == "=" {
+            lex_two(lx, "NE", "!=", start_line, start_col)
+        } else {
+            lex_fail(lx, start_line, start_col, "unexpected character '!'")
+        }
+    } else if ch == "<" {
+        if lx.pos + 1 < lx.length and char_at(lx.source, lx.pos + 1) == "=" {
+            lex_two(lx, "LE", "<=", start_line, start_col)
+        } else if lx.pos + 1 < lx.length and char_at(lx.source, lx.pos + 1) == "<" {
+            lex_two(lx, "SHL", "<<", start_line, start_col)
+        } else {
+            lex_single(lx, "LT", "<", start_line, start_col)
+        }
+    } else if ch == ">" {
+        if lx.pos + 1 < lx.length and char_at(lx.source, lx.pos + 1) == "=" {
+            lex_two(lx, "GE", ">=", start_line, start_col)
+        } else if lx.pos + 1 < lx.length and char_at(lx.source, lx.pos + 1) == ">" {
+            lex_two(lx, "SHR", ">>", start_line, start_col)
+        } else {
+            lex_single(lx, "GT", ">", start_line, start_col)
+        }
+    } else if ch == "&" {
+        lex_single(lx, "AMP", "&", start_line, start_col)
+    } else if ch == "|" {
+        lex_single(lx, "PIPE", "|", start_line, start_col)
+    } else if ch == "^" {
+        lex_single(lx, "CARET", "^", start_line, start_col)
+    } else if ch == "(" {
+        lex_advance(lx)
+        lx.paren = lx.paren + 1
+        lex_push(lx, "LPAREN", "(", start_line, start_col)
+    } else if ch == ")" {
+        lex_advance(lx)
+        if lx.paren > 0 {
+            lx.paren = lx.paren - 1
+        }
+        lex_push(lx, "RPAREN", ")", start_line, start_col)
+    } else if ch == "{" {
+        lex_single(lx, "LBRACE", "{", start_line, start_col)
+    } else if ch == "}" {
+        lex_single(lx, "RBRACE", "}", start_line, start_col)
+    } else if ch == "[" {
+        lex_advance(lx)
+        lx.bracket = lx.bracket + 1
+        lex_push(lx, "LBRACKET", "[", start_line, start_col)
+    } else if ch == "]" {
+        lex_advance(lx)
+        if lx.bracket > 0 {
+            lx.bracket = lx.bracket - 1
+        }
+        lex_push(lx, "RBRACKET", "]", start_line, start_col)
+    } else if ch == "," {
+        lex_single(lx, "COMMA", ",", start_line, start_col)
+    } else if ch == ":" {
+        lex_single(lx, "COLON", ":", start_line, start_col)
+    } else if ch == "." {
+        lex_single(lx, "DOT", ".", start_line, start_col)
+    } else if ch == "\"" {
+        lex_string(lx)
+    } else if lex_is_digit(ch) {
+        lex_number(lx)
+    } else if lex_is_ident_start(ch) {
+        lex_ident(lx)
+    } else {
+        lex_fail(lx, start_line, start_col, "unexpected character")
+    }
+}
+
+lex_run(lx: Lexer) {
+    while lx.pos < lx.length {
+        ch = char_at(lx.source, lx.pos)
+        if ch == " " or ch == "\t" or ch == "\r" {
+            lex_advance(lx)
+        } else if ch == "\n" {
+            if lx.paren == 0 and lx.bracket == 0 {
+                lex_push(lx, "NEWLINE", "\n", lx.line, lx.col)
+            }
+            lx.pos = lx.pos + 1
+            lx.line = lx.line + 1
+            lx.col = 1
+        } else if ch == "/" and lx.pos + 1 < lx.length and char_at(lx.source, lx.pos + 1) == "/" {
+            lx.pos = lx.pos + 2
+            lx.col = lx.col + 2
+            while lx.pos < lx.length and char_at(lx.source, lx.pos) != "\n" {
+                lx.pos = lx.pos + 1
+                lx.col = lx.col + 1
+            }
+        } else {
+            lex_one(lx)
+        }
+    }
+    lex_push(lx, "EOF", "EOF", lx.line, lx.col)
+}

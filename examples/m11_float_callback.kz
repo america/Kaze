@@ -1,0 +1,46 @@
+// M11 sample: float (64bit double), function pointers (fn_ptr) and memory freeing
+pack Vec2 {
+    x: float
+    y: float
+}
+
+scale(v: Vec2, factor: float) float {
+    return v.x * factor + v.y
+}
+
+main() {
+    // float リテラル・四則演算・単項・比較
+    a = 1.5
+    b: float = 2.5
+    print(a + b)
+    print(b - a)
+    print(7.0 / 2.0)
+    print(-a)
+    print(1.5 < 2.0)
+    print(3.5 >= 4.0)
+
+    // 型変換
+    print(to_float(5) + 0.5)
+    print(to_float("2.25") * 2.0)
+    print(to_int(3.9))
+    print("v=" + to_str(1.25))
+
+    // float のリスト・辞書・pack
+    xs = [1.5, 2.5, 3.5]
+    print(xs[0] + xs[1] + xs[2])
+    m = {"scale": 1.25}
+    m["dpi"] = 96.5
+    print(m["scale"] + m["dpi"])
+    v = Vec2 { x: 3.0, y: 4.0 }
+    print(scale(v, 2.0))
+
+    // 関数ポインタ（ユーザー定義関数のアドレスを ptr として取得）
+    p = fn_ptr(scale)
+    print(p != null)
+
+    // メモリ解放（浅い解放、NULL は安全に無視）
+    free_list(xs)
+    free_map(m)
+    free_pack(v)
+    print("done")
+}

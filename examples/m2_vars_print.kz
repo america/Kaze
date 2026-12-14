@@ -1,0 +1,7 @@
+// M2 sample: local variables and print
+main() {
+    x = 10
+    y = x + 5
+    print(y)
+    return 0
+}

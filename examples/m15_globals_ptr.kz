@@ -1,0 +1,50 @@
+// M15 sample: global variables, raw pointer read/write (load_*/store_*/ptr_add)
+// and type conversions (to_ptr / to_int(ptr))
+
+// グローバル変数（型注釈・初期化子とも必須。スカラー型のみ、初期化子はリテラル/null）
+counter: int = 0
+greeting: str = "hello"
+ratio: float = 1.5
+verbose: bool = true
+saved: ptr = null
+
+extern "malloc" c_malloc(n: int) ptr
+extern "free" c_free(p: ptr)
+
+bump() {
+    counter = counter + 1
+}
+
+main() {
+    // グローバルの参照（全関数から）
+    print(greeting)
+    print(ratio)
+    print(verbose)
+
+    bump()
+    bump()
+    print(counter)
+
+    // malloc した領域へのポインタ読み書き
+    buf = c_malloc(32)
+    store_i32(buf, 12345)
+    print(load_i32(buf))
+    store_u8(ptr_add(buf, 4), 7)
+    print(load_u8(ptr_add(buf, 4)))
+    store_i64(ptr_add(buf, 8), 1 << 40)
+    print(load_i64(ptr_add(buf, 8)))
+    store_f64(ptr_add(buf, 16), 2.5)
+    print(load_f64(ptr_add(buf, 16)))
+
+    // ptr <-> int の相互変換（ビット再解釈）
+    n = to_int(buf)
+    print(n != 0)
+    print(to_ptr(n) == buf)
+
+    // グローバルへの代入
+    saved = buf
+    print(saved != null)
+
+    c_free(buf)
+    print("done")
+}

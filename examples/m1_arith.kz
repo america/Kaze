@@ -1,0 +1,4 @@
+// M1 sample: integer arithmetic and return
+main() {
+    return 2 + 3 * 4
+}

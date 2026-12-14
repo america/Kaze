@@ -1,0 +1,32 @@
+// M6: リスト・辞書・for・break/continue・split のサンプル
+main() {
+    text = "the quick brown fox jumps over the lazy dog the fox"
+    counts: map[str, int] = {}
+    for word in split(text, " ") {
+        if has(counts, word) {
+            counts[word] = counts[word] + 1
+        } else {
+            counts[word] = 1
+        }
+    }
+
+    print("words=" + to_str(len(split(text, " "))))
+    for key in keys(counts) {
+        print(key + ": " + to_str(counts[key]))
+    }
+
+    evens: [int] = []
+    for n in range(1, 21) {
+        if n % 2 != 0 {
+            continue
+        }
+        if n > 12 {
+            break
+        }
+        push(evens, n)
+    }
+    print("evens=" + to_str(len(evens)))
+    for n in evens {
+        print(n)
+    }
+}

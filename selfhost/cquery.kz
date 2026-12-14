@@ -1,0 +1,334 @@
+// M16c: cinclude 指令と C ヘッダのクエリ組み込み（c_const / c_sizeof /
+// c_alignof / c_offsetof / c_member_size）。
+//
+// cinclude 一式を 1 つの翻訳単位として cpp.kz で前処理し、cparse.kz で
+// 解析した結果をクエリの評価に使う。クエリは sema の前に Int リテラルへ
+// 畳み込むので、コード生成・ABI・ランタイムは変わらない。
+
+use "ast.kz"
+use "cpp.kz"
+use "cparse.kz"
+
+// 解析済みのヘッダ単位。c_const のオブジェクトマクロ評価に CppState が要る
+// （cparse_const_lookup の引数）。
+pack CQueryCtx {
+    u: CUnit
+    st: CppState
+}
+
+// cinclude の解決結果: 見つかったパスと、見つかった -I の位置。
+pack CIncludeResolved {
+    path: str
+    index: int
+}
+
+cquery_builtin(name: str) bool {
+    if name == "c_const" {
+        return true
+    }
+    if name == "c_sizeof" {
+        return true
+    }
+    if name == "c_alignof" {
+        return true
+    }
+    if name == "c_offsetof" {
+        return true
+    }
+    if name == "c_member_size" {
+        return true
+    }
+    return false
+}
+
+// p_error / sema_fail と同じ書式の file:line:col 付きエラー。eprint + exit(1)。
+cquery_fail(file: str, line: int, col: int, msg: str) {
+    eprint(file + ":" + to_str(line) + ":" + to_str(col) + ": " + msg)
+    exit(1)
+}
+
+// cinclude のパスを -I で解決して、見つかったパスと -I の位置を返す。
+// 見つからなければ cinclude の宣言位置で cquery_fail。
+// 開くパスは cpp_include と同じ「探索で見つかったパス」のまま返し、
+// #include_next の開始位置は cpp_include の child_next と同じ index + 1。
+cquery_resolve(dirs: [str], incs: [CIncludeDecl]) [CIncludeResolved] {
+    resolved: [CIncludeResolved] = []
+    for inc in incs {
+        if inc.path == "" {
+            cquery_fail(inc.file, inc.line, inc.col, "cannot find C header ''")
+        }
+        found = ""
+        found_index = 0
+        i = 0
+        while i < len(dirs) {
+            cand = path_join(dirs[i], inc.path)
+            if file_exists(cand) {
+                found = cand
+                found_index = i
+                break
+            }
+            i = i + 1
+        }
+        if found == "" {
+            cquery_fail(inc.file, inc.line, inc.col, "cannot find C header '" + inc.path + "'")
+        }
+        push(resolved, CIncludeResolved { path: found, index: found_index })
+    }
+    return resolved
+}
+
+// cinclude のヘッダが引くコンパイラ内蔵ヘッダ（stddef.h / stdbool.h など）を
+// 前処理だけでも解決できるようにする。cinclude 自体の探索は従来どおり -I だけ
+// （cquery_resolve は dirs をそのまま使う）で、ここでは cpp に渡す探索列に
+// gcc の内蔵 include を 1 本足す。既に -I で渡されている場合は重複させない。
+cquery_preprocess_dirs(dirs: [str]) [str] {
+    out: [str] = []
+    for d in dirs {
+        push(out, d)
+    }
+    gccinc = trim(exec("gcc -print-file-name=include"))
+    if gccinc == "" or gccinc == "include" {
+        return out
+    }
+    for d in out {
+        if d == gccinc {
+            return out
+        }
+    }
+    push(out, gccinc)
+    return out
+}
+
+// cinclude 一式を 1 つの翻訳単位として前処理・解析する。
+// 重複 cinclude は C の #include と同じ意味にする: #pragma once は st.once で
+// 1 回だけ、st.included は cpp_include と同じく記録だけ（ガードマクロを持つ
+// ヘッダは 2 回目がマクロ表の共有で空になる）。cpp_process_file には解決した
+// -I の位置 + 1 を渡す（#include_next の開始位置を cpp_include と揃える）。
+cquery_build(resolved: [CIncludeResolved], dirs: [str], defines: [str]) CQueryCtx {
+    pp_dirs = cquery_preprocess_dirs(dirs)
+    st = cpp_new_state(pp_dirs, defines)
+    if len(resolved) > 0 {
+        st.base_file = resolved[0].path
+    }
+    st.collect = true
+    st.include_level = -1
+    st.ptoks = []
+    for r in resolved {
+        norm = path_normalize(r.path)
+        if has(st.once, norm) and st.once[norm] {
+            continue
+        }
+        st.included[norm] = true
+        cpp_process_file(st, r.path, r.path, r.index + 1)
+    }
+    u = CUnit { structs: [], tags: {}, typedefs: {}, consts: {} }
+    cparse_parse(u, st.ptoks)
+    return CQueryCtx { u: u, st: st }
+}
+
+// 文字列引数を CTok の列にする。
+cquery_tokens(text: str, file: str, line: int) [CTok] {
+    return cparse_query_tokens(text, file, line)
+}
+
+// sizeof / alignof / offsetof は cparse_eval_query（--layout と同じ評価器）に
+// そのまま渡す。typeof の文法・エラー位置・メッセージを共有するため。
+cquery_eval_type_query(ctx: CQueryCtx, head: str, type_text: str, path_text: str, file: str, line: int) int {
+    g_query_file = file
+    g_query_line = line
+    type_toks = cquery_tokens(type_text, file, line)
+    full: [CTok] = []
+    push(full, CTok { text: head, file: file, line: line, pragma: false })
+    push(full, CTok { text: "(", file: file, line: line, pragma: false })
+    for t in type_toks {
+        push(full, t)
+    }
+    if path_text != "" {
+        push(full, CTok { text: ",", file: file, line: line, pragma: false })
+        path_toks = cquery_tokens(path_text, file, line)
+        for t in path_toks {
+            push(full, t)
+        }
+    }
+    push(full, CTok { text: ")", file: file, line: line, pragma: false })
+    return cparse_eval_query(ctx.u, ctx.st, full)
+}
+
+// c_member_size 用: 型名とメンバーパスを --layout の offsetof と同じ手続きで
+// 解析し、最後のメンバーの型のバイト数を返す。
+cquery_eval_member_size(ctx: CQueryCtx, type_text: str, path_text: str, file: str, line: int) int {
+    g_query_file = file
+    g_query_line = line
+    toks = cquery_tokens(type_text, file, line)
+    if len(toks) == 0 {
+        cparse_err(file, line, "expected type specifier")
+    }
+    spec = cparse_type_name(ctx.u, toks, 0)
+    if spec.next != len(toks) {
+        cparse_err(file, line, "invalid member size query")
+    }
+    ptoks = cquery_tokens(path_text, file, line)
+    if len(ptoks) == 0 or not cparse_is_ident(ptoks[0].text) {
+        cparse_err(file, line, "invalid offsetof path")
+    }
+    path: [str] = []
+    push(path, ptoks[0].text)
+    p = 1
+    while p < len(ptoks) and ptoks[p].text == "." {
+        p = p + 1
+        if p >= len(ptoks) or not cparse_is_ident(ptoks[p].text) {
+            cparse_err(file, line, "invalid offsetof path")
+        }
+        push(path, ptoks[p].text)
+        p = p + 1
+    }
+    if p < len(ptoks) and ptoks[p].text == "[" {
+        cparse_err(ptoks[p].file, ptoks[p].line, "array subscript is not supported in offsetof")
+    }
+    if p != len(ptoks) {
+        cparse_err(file, line, "invalid offsetof path")
+    }
+    return cparse_member_size(ctx.u, spec.ty, path, file, line)
+}
+
+// 1 個の c_* 呼び出しを評価して整数を返す。
+// Kaze 側の引数の形の誤りだけ cquery_fail（file:line:col）。型名・パスの
+// 解析エラーは cparse 側の cparse_err（kaze-cparse: file:line:）に任せる。
+cquery_eval(ctx: CQueryCtx, name: str, items: [Expr], file: str, line: int, col: int) int {
+    if name == "c_const" {
+        if len(items) != 1 or items[0].kind != "Str" {
+            cquery_fail(file, line, col, "c_const requires 1 string literal argument")
+        }
+        text = items[0].str_val
+        if not cparse_is_ident(text) {
+            cquery_fail(file, line, col, "c_const requires a single identifier name")
+        }
+        g_query_file = file
+        g_query_line = line
+        return cparse_const_lookup(ctx.u, ctx.st, text)
+    }
+    if name == "c_sizeof" or name == "c_alignof" {
+        if len(items) != 1 {
+            cquery_fail(file, line, col, name + " requires 1 string literal argument")
+        }
+        if items[0].kind != "Str" {
+            cquery_fail(file, line, col, name + " requires a string literal argument")
+        }
+        type_text = items[0].str_val
+        if type_text == "" {
+            cquery_fail(file, line, col, name + " requires a non-empty type name")
+        }
+        head = "sizeof"
+        if name == "c_alignof" {
+            head = "__alignof__"
+        }
+        return cquery_eval_type_query(ctx, head, type_text, "", file, line)
+    }
+    if name == "c_offsetof" {
+        if len(items) != 2 or items[0].kind != "Str" or items[1].kind != "Str" {
+            cquery_fail(file, line, col, "c_offsetof requires 2 string literal arguments")
+        }
+        type_text = items[0].str_val
+        if type_text == "" {
+            cquery_fail(file, line, col, "c_offsetof requires a non-empty type name")
+        }
+        path_text = items[1].str_val
+        if path_text == "" {
+            cquery_fail(file, line, col, "c_offsetof requires a non-empty member path")
+        }
+        return cquery_eval_type_query(ctx, "offsetof", type_text, path_text, file, line)
+    }
+    // c_member_size
+    if len(items) != 2 or items[0].kind != "Str" or items[1].kind != "Str" {
+        cquery_fail(file, line, col, "c_member_size requires 2 string literal arguments")
+    }
+    type_text = items[0].str_val
+    if type_text == "" {
+        cquery_fail(file, line, col, "c_member_size requires a non-empty type name")
+    }
+    path_text = items[1].str_val
+    if path_text == "" {
+        cquery_fail(file, line, col, "c_member_size requires a non-empty member path")
+    }
+    return cquery_eval_member_size(ctx, type_text, path_text, file, line)
+}
+
+// 式を再帰的に歩き、c_* 呼び出しを Int リテラルへ置き換えたコピーを返す。
+cquery_expr(ctx: CQueryCtx, e: Expr, file: str) Expr {
+    if e.kind == "Call" and cquery_builtin(e.name) {
+        v = cquery_eval(ctx, e.name, e.kids, file, e.line, e.col)
+        n = new_expr("Int", e.line, e.col)
+        n.int_val = v
+        return n
+    }
+    ne = e
+    kids: [Expr] = []
+    for k in e.kids {
+        push(kids, cquery_expr(ctx, k, file))
+    }
+    ne.kids = kids
+    entries: [Expr] = []
+    for en in e.entries {
+        push(entries, cquery_expr(ctx, en, file))
+    }
+    ne.entries = entries
+    return ne
+}
+
+// 文とその本体・else 節を再帰的に畳み込む。
+cquery_stmts(ctx: CQueryCtx, stmts: [Stmt], file: str) [Stmt] {
+    out: [Stmt] = []
+    for st in stmts {
+        ns = st
+        exs: [Expr] = []
+        for e in st.exprs {
+            push(exs, cquery_expr(ctx, e, file))
+        }
+        ns.exprs = exs
+        if len(st.body) > 0 {
+            ns.body = cquery_stmts(ctx, st.body, file)
+        }
+        if len(st.alt) > 0 {
+            ns.alt = cquery_stmts(ctx, st.alt, file)
+        }
+        push(out, ns)
+    }
+    return out
+}
+
+// コンパイル経路の入口。cinclude が 1 個も無ければ不活性（既存の意味不変）。
+cquery_fold(loader: Loader, dirs: [str], defines: [str]) Loader {
+    if len(loader.cincs) == 0 {
+        return loader
+    }
+    resolved = cquery_resolve(dirs, loader.cincs)
+    ctx = cquery_build(resolved, dirs, defines)
+
+    for ex in loader.externs {
+        if cquery_builtin(ex.name) {
+            cquery_fail(ex.file, ex.line, ex.col, ex.name + " is reserved by cinclude")
+        }
+    }
+    for fn in loader.fns {
+        if cquery_builtin(fn.name) {
+            cquery_fail(fn.file, fn.line, fn.col, fn.name + " is reserved by cinclude")
+        }
+    }
+
+    globals: [GlobDef] = []
+    for g in loader.globals {
+        ng = g
+        ng.init = cquery_expr(ctx, g.init, g.file)
+        push(globals, ng)
+    }
+    loader.globals = globals
+
+    fns: [FnDef] = []
+    for fn in loader.fns {
+        nf = fn
+        nf.body = cquery_stmts(ctx, fn.body, fn.file)
+        push(fns, nf)
+    }
+    loader.fns = fns
+    return loader
+}

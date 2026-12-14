@@ -1,0 +1,127 @@
+// Kaze selfhost: shared AST and token data definitions.
+
+pack Token {
+    kind: str
+    text: str
+    line: int
+    col: int
+}
+
+pack TypeRef {
+    text: str
+}
+
+pack FieldDef {
+    name: str
+    ty: TypeRef
+    line: int
+    col: int
+}
+
+pack PackDef {
+    name: str
+    fields: [FieldDef]
+    line: int
+    col: int
+    file: str
+}
+
+pack ParamDef {
+    name: str
+    ty: TypeRef
+    line: int
+    col: int
+}
+
+pack ExternDef {
+    name: str
+    c_symbol: str
+    params: [ParamDef]
+    ret: TypeRef
+    line: int
+    col: int
+    file: str
+}
+
+pack FnDef {
+    name: str
+    params: [ParamDef]
+    ret: TypeRef
+    body: [Stmt]
+    line: int
+    col: int
+    file: str
+}
+
+pack UseDecl {
+    path: str
+    line: int
+    col: int
+}
+
+pack CIncludeDecl {
+    path: str
+    file: str
+    line: int
+    col: int
+}
+
+pack GlobDef {
+    name: str
+    ty: TypeRef
+    init: Expr
+    line: int
+    col: int
+    file: str
+}
+
+pack ParsedFile {
+    uses: [UseDecl]
+    cincs: [CIncludeDecl]
+    packs: [PackDef]
+    externs: [ExternDef]
+    fns: [FnDef]
+    globals: [GlobDef]
+}
+
+pack Program {
+    packs: [PackDef]
+    externs: [ExternDef]
+    fns: [FnDef]
+    globals: [GlobDef]
+}
+
+// Expression node. The `kind` field selects the variant:
+//   Int, Str, Bool, Var, Call, Unary, Binary, ListLit, MapLit, Index,
+//   Field, PackLit
+// `kids` holds operands/arguments/items. For MapLit the keys are in `kids`
+// and the values are in `entries`. For PackLit `names` holds the field names
+// and `kids` holds the corresponding values.
+pack Expr {
+    kind: str
+    int_val: int
+    str_val: str
+    bool_val: bool
+    name: str
+    op: str
+    line: int
+    col: int
+    kids: [Expr]
+    entries: [Expr]
+    names: [str]
+}
+
+// Statement node. The `kind` field selects the variant:
+//   TypedDecl, AssignOrInfer, Print, Return, Block, If, While, For, Break,
+//   Continue, IndexAssign, FieldAssign, Expr
+pack Stmt {
+    kind: str
+    name: str
+    ty: str
+    line: int
+    col: int
+    exprs: [Expr]
+    body: [Stmt]
+    alt: [Stmt]
+    has_alt: bool
+}

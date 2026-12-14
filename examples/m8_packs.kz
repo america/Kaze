@@ -1,0 +1,29 @@
+pack Item {
+    name: str
+    price: int
+}
+
+pack Order {
+    item: Item
+    qty: int
+}
+
+total(order: Order) int {
+    return order.item.price * order.qty
+}
+
+main() {
+    order = Order { item: Item { name: "tea", price: 120 }, qty: 3 }
+    print(order.item.name)
+    print(total(order))
+    order.qty = 5
+    print(total(order))
+
+    items = [order.item, Item { name: "coffee", price: 200 }]
+    for item in items {
+        print(item.name + ": " + to_str(item.price))
+    }
+
+    pair = json_get("{\"lang\":\"kaze\",\"version\":8}", "lang")
+    print(pair + "/" + substr("M8 complete", 0, 2))
+}

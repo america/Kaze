@@ -1,0 +1,971 @@
+// Kaze selfhost: semantic analysis (type inference, scope checks, pack
+// validation, builtin typing) for the M1-M8 language.
+
+pack SemFnSig {
+    params: [str]
+    ret: str
+    line: int
+    col: int
+    file: str
+    is_extern: bool
+}
+
+pack SemPackInfo {
+    names: [str]
+    types: [str]
+}
+
+sema_fail(file: str, line: int, col: int, message: str) {
+    eprint(file + ":" + to_str(line) + ":" + to_str(col) + ": " + message)
+    exit(1)
+}
+
+ty_is_list(ty: str) bool {
+    return len(ty) >= 2 and char_at(ty, 0) == "["
+}
+
+ty_elem(ty: str) str {
+    return substr(ty, 1, len(ty) - 2)
+}
+
+ty_is_map(ty: str) bool {
+    return starts_with(ty, "map[")
+}
+
+ty_map_val(ty: str) str {
+    return substr(ty, 8, len(ty) - 9)
+}
+
+ty_list_of(elem: str) str {
+    return "[" + elem + "]"
+}
+
+ty_map_of(val: str) str {
+    return "map[str," + val + "]"
+}
+
+sema_effective_return(fn: FnDef) str {
+    if fn.name == "main" and fn.ret.text == "void" {
+        return "int"
+    }
+    return fn.ret.text
+}
+
+sema_check_type(ty: str, names: map[str, bool], file: str, line: int, col: int) {
+    if ty == "int" or ty == "bool" or ty == "str" or ty == "void" {
+        return
+    }
+    if ty == "float" or ty == "ptr" {
+        return
+    }
+    if ty_is_list(ty) {
+        sema_check_type(ty_elem(ty), names, file, line, col)
+        return
+    }
+    if ty_is_map(ty) {
+        sema_check_type(ty_map_val(ty), names, file, line, col)
+        return
+    }
+    if not has(names, ty) {
+        sema_fail(file, line, col, "undefined type '" + ty + "'")
+    }
+}
+
+sema_collect_packs(packs: [PackDef]) map[str, SemPackInfo] {
+    names: map[str, bool] = {}
+    for pk in packs {
+        if has(names, pk.name) {
+            sema_fail(pk.file, pk.line, pk.col, "pack '" + pk.name + "' is already defined")
+        }
+        names[pk.name] = true
+    }
+
+    infos: map[str, SemPackInfo] = {}
+    for pk in packs {
+        seen: map[str, bool] = {}
+        fnames: [str] = []
+        ftypes: [str] = []
+        for field in pk.fields {
+            if has(seen, field.name) {
+                sema_fail(pk.file, field.line, field.col, "field '" + field.name + "' is already declared in pack '" + pk.name + "'")
+            }
+            seen[field.name] = true
+            sema_check_type(field.ty.text, names, pk.file, field.line, field.col)
+            push(fnames, field.name)
+            push(ftypes, field.ty.text)
+        }
+        infos[pk.name] = SemPackInfo { names: fnames, types: ftypes }
+    }
+    return infos
+}
+
+sema_check_pack_cycles(packs: [PackDef]) {
+    by_name: map[str, PackDef] = {}
+    for pk in packs {
+        by_name[pk.name] = pk
+    }
+    visited: map[str, bool] = {}
+    path: [str] = []
+    for pk in packs {
+        if not has(visited, pk.name) {
+            sema_pack_cycle(pk.name, by_name, path, visited)
+        }
+    }
+}
+
+sema_path_has(items: [str], target: str) bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    return false
+}
+
+sema_pack_cycle(name: str, by_name: map[str, PackDef], path: [str], visited: map[str, bool]) {
+    push(path, name)
+    if has(by_name, name) {
+        pk = by_name[name]
+        for field in pk.fields {
+            ty = field.ty.text
+            if not ty_is_list(ty) and not ty_is_map(ty) and has(by_name, ty) {
+                if sema_path_has(path, ty) {
+                    sema_fail(pk.file, field.line, field.col, "recursive pack type '" + ty + "'")
+                }
+                if not has(visited, ty) {
+                    sema_pack_cycle(ty, by_name, path, visited)
+                }
+            }
+        }
+    }
+    pop(path)
+    visited[name] = true
+}
+
+// パラメータのクラス別上限検査。System V AMD64 のレジスタ渡しに合わせ、
+// 整数系（int/bool/str/ptr）は 6 個まで、float は 8 個までとする。
+// extern 側と fn 側の両ループから呼ぶ。kind は "extern function" / "function"。
+sema_check_param_classes(kind: str, name: str, params: [ParamDef], file: str, line: int, col: int) {
+    ints = 0
+    floats = 0
+    for param in params {
+        if param.ty.text == "float" {
+            floats = floats + 1
+        } else {
+            ints = ints + 1
+        }
+    }
+    if ints > 6 {
+        sema_fail(file, line, col, kind + " '" + name + "' has too many integer parameters (at most 6)")
+    }
+    if floats > 8 {
+        sema_fail(file, line, col, kind + " '" + name + "' has too many float parameters (at most 8)")
+    }
+}
+
+sema_collect_signatures(fns: [FnDef], externs: [ExternDef], names: map[str, bool]) map[str, SemFnSig] {
+    sigs: map[str, SemFnSig] = {}
+    for ex in externs {
+        if has(sigs, ex.name) {
+            sema_fail(ex.file, ex.line, ex.col, "function '" + ex.name + "' is already defined")
+        }
+        sema_check_param_classes("extern function", ex.name, ex.params, ex.file, ex.line, ex.col)
+        seen: map[str, bool] = {}
+        ptypes: [str] = []
+        for param in ex.params {
+            if has(seen, param.name) {
+                sema_fail(ex.file, param.line, param.col, "parameter '" + param.name + "' is already declared")
+            }
+            seen[param.name] = true
+            sema_check_type(param.ty.text, names, ex.file, param.line, param.col)
+            push(ptypes, param.ty.text)
+        }
+        sema_check_type(ex.ret.text, names, ex.file, ex.line, ex.col)
+        sigs[ex.name] = SemFnSig {
+            params: ptypes,
+            ret: ex.ret.text,
+            line: ex.line,
+            col: ex.col,
+            file: ex.file,
+            is_extern: true
+        }
+    }
+    for fn in fns {
+        if fn.name == "main" and fn.ret.text != "void" and fn.ret.text != "int" {
+            sema_fail(fn.file, fn.line, fn.col, "'main' must return int")
+        }
+        if has(sigs, fn.name) {
+            sema_fail(fn.file, fn.line, fn.col, "function '" + fn.name + "' is already defined")
+        }
+        sema_check_param_classes("function", fn.name, fn.params, fn.file, fn.line, fn.col)
+        seen: map[str, bool] = {}
+        ptypes: [str] = []
+        for param in fn.params {
+            if has(seen, param.name) {
+                sema_fail(fn.file, param.line, param.col, "parameter '" + param.name + "' is already declared")
+            }
+            seen[param.name] = true
+            push(ptypes, param.ty.text)
+        }
+        ret = sema_effective_return(fn)
+        sigs[fn.name] = SemFnSig {
+            params: ptypes,
+            ret: ret,
+            line: fn.line,
+            col: fn.col,
+            file: fn.file,
+            is_extern: false
+        }
+    }
+    return sigs
+}
+
+sema_collect_globals(globals: [GlobDef], sigs: map[str, SemFnSig]) map[str, str] {
+    types: map[str, str] = {}
+    for glob in globals {
+        if has(types, glob.name) {
+            sema_fail(glob.file, glob.line, glob.col, "global '" + glob.name + "' is already defined")
+        }
+        if has(sigs, glob.name) {
+            sema_fail(glob.file, glob.line, glob.col, "global '" + glob.name + "' conflicts with a function")
+        }
+        ty = glob.ty.text
+        if not (ty == "int" or ty == "float" or ty == "bool" or ty == "str" or ty == "ptr") {
+            sema_fail(glob.file, glob.line, glob.col, "global '" + glob.name + "' must have a scalar type (int, float, bool, str or ptr)")
+        }
+        init_kind = glob.init.kind
+        ok = false
+        if ty == "int" and init_kind == "Int" {
+            ok = true
+        } else if ty == "float" and init_kind == "Float" {
+            ok = true
+        } else if ty == "bool" and init_kind == "Bool" {
+            ok = true
+        } else if ty == "str" and init_kind == "Str" {
+            ok = true
+        } else if ty == "ptr" and init_kind == "Null" {
+            ok = true
+        }
+        if not ok {
+            sema_fail(glob.file, glob.line, glob.col, "global '" + glob.name + "' must be initialized with a matching literal or null")
+        }
+        types[glob.name] = ty
+    }
+    return types
+}
+
+sema_analyze(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef], input_file: str) {
+    pinfos = sema_collect_packs(packs)
+    sema_check_pack_cycles(packs)
+    names = sema_pack_names(packs)
+    sigs = sema_collect_signatures(fns, externs, names)
+    global_types = sema_collect_globals(globals, sigs)
+
+    has_user_main = false
+    for fn in fns {
+        if fn.name == "main" {
+            has_user_main = true
+        }
+    }
+    if not has_user_main {
+        if len(fns) == 0 {
+            sema_fail(input_file, 0, 0, "missing 'main' function")
+        }
+        first = fns[0]
+        sema_fail(first.file, first.line, first.col, "missing 'main' function")
+    }
+    main_sig = sigs["main"]
+    if len(main_sig.params) != 0 {
+        sema_fail(main_sig.file, main_sig.line, main_sig.col, "'main' must not take parameters")
+    }
+
+    for fn in fns {
+        scopes: [map[str, str]] = [global_types, {}]
+        for param in fn.params {
+            scopes[1][param.name] = param.ty.text
+            sema_check_type(param.ty.text, sema_pack_names(packs), fn.file, param.line, param.col)
+        }
+        sema_check_type(sema_effective_return(fn), sema_pack_names(packs), fn.file, fn.line, fn.col)
+        sema_stmts(fn.body, scopes, sigs, pinfos, fn, 0)
+    }
+}
+
+// The pack-name set is rebuilt cheaply; used only for parameter/return checks.
+sema_pack_names(packs: [PackDef]) map[str, bool] {
+    names: map[str, bool] = {}
+    for pk in packs {
+        names[pk.name] = true
+    }
+    return names
+}
+
+sema_lookup(name: str, scopes: [map[str, str]]) str {
+    i = len(scopes) - 1
+    while i >= 0 {
+        if has(scopes[i], name) {
+            return scopes[i][name]
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+sema_stmts(stmts: [Stmt], scopes: [map[str, str]], sigs: map[str, SemFnSig], packs: map[str, SemPackInfo], fn: FnDef, loop_depth: int) {
+    for stmt in stmts {
+        sema_stmt(stmt, scopes, sigs, packs, fn, loop_depth)
+    }
+}
+
+sema_stmt(stmt: Stmt, scopes: [map[str, str]], sigs: map[str, SemFnSig], packs: map[str, SemPackInfo], fn: FnDef, loop_depth: int) {
+    if stmt.kind == "TypedDecl" {
+        idx = len(scopes) - 1
+        if has(scopes[idx], stmt.name) {
+            sema_fail(fn.file, stmt.line, stmt.col, "variable '" + stmt.name + "' is already declared")
+        }
+        sema_check_type(stmt.ty, sema_pack_names_of(packs), fn.file, stmt.line, stmt.col)
+        init_ty = sema_expr(stmt.exprs[0], stmt.ty, scopes, sigs, packs, fn)
+        if init_ty == "void" {
+            sema_fail(fn.file, stmt.line, stmt.col, "void value cannot be assigned to a variable")
+        }
+        if init_ty != stmt.ty {
+            sema_fail(fn.file, stmt.line, stmt.col, "type mismatch: declared '" + stmt.ty + "' but initializer is '" + init_ty + "'")
+        }
+        scopes[idx][stmt.name] = stmt.ty
+    } else if stmt.kind == "AssignOrInfer" {
+        existing = sema_lookup(stmt.name, scopes)
+        expected = ""
+        if existing != "" {
+            expected = existing
+        }
+        expr_ty = sema_expr(stmt.exprs[0], expected, scopes, sigs, packs, fn)
+        if expr_ty == "void" {
+            sema_fail(fn.file, stmt.line, stmt.col, "void value cannot be assigned to a variable")
+        }
+        if existing != "" {
+            if existing != expr_ty {
+                sema_fail(fn.file, stmt.line, stmt.col, "type mismatch: variable '" + stmt.name + "' is '" + existing + "' but expression is '" + expr_ty + "'")
+            }
+        } else {
+            scopes[len(scopes) - 1][stmt.name] = expr_ty
+        }
+    } else if stmt.kind == "Print" {
+        ty = sema_expr(stmt.exprs[0], "", scopes, sigs, packs, fn)
+        if not (ty == "int" or ty == "bool" or ty == "str" or ty == "float" or ty == "ptr") {
+            sema_fail(fn.file, stmt.line, stmt.col, "cannot print a value of type '" + ty + "'")
+        }
+    } else if stmt.kind == "Return" {
+        ret = sema_effective_return(fn)
+        if len(stmt.exprs) > 0 {
+            ty = sema_expr(stmt.exprs[0], ret, scopes, sigs, packs, fn)
+            if ty == "void" {
+                sema_fail(fn.file, stmt.line, stmt.col, "void value cannot be returned")
+            }
+            if ty != ret {
+                sema_fail(fn.file, stmt.line, stmt.col, "return type mismatch: expected '" + ret + "' but got '" + ty + "'")
+            }
+        } else {
+            if ret != "void" and fn.name != "main" {
+                sema_fail(fn.file, stmt.line, stmt.col, "return value required")
+            }
+        }
+    } else if stmt.kind == "Block" {
+        push(scopes, {})
+        sema_stmts(stmt.body, scopes, sigs, packs, fn, loop_depth)
+        pop(scopes)
+    } else if stmt.kind == "If" {
+        cond_ty = sema_expr(stmt.exprs[0], "bool", scopes, sigs, packs, fn)
+        if cond_ty != "bool" {
+            sema_fail(fn.file, stmt.line, stmt.col, "condition must be bool, but got '" + cond_ty + "'")
+        }
+        push(scopes, {})
+        sema_stmts(stmt.body, scopes, sigs, packs, fn, loop_depth)
+        pop(scopes)
+        if stmt.has_alt {
+            for alt_stmt in stmt.alt {
+                sema_stmt(alt_stmt, scopes, sigs, packs, fn, loop_depth)
+            }
+        }
+    } else if stmt.kind == "While" {
+        cond_ty = sema_expr(stmt.exprs[0], "bool", scopes, sigs, packs, fn)
+        if cond_ty != "bool" {
+            sema_fail(fn.file, stmt.line, stmt.col, "condition must be bool, but got '" + cond_ty + "'")
+        }
+        push(scopes, {})
+        sema_stmts(stmt.body, scopes, sigs, packs, fn, loop_depth + 1)
+        pop(scopes)
+    } else if stmt.kind == "For" {
+        iter_ty = sema_expr(stmt.exprs[0], "", scopes, sigs, packs, fn)
+        if not ty_is_list(iter_ty) {
+            sema_fail(fn.file, stmt.line, stmt.col, "'for' expects a list, but got '" + iter_ty + "'")
+        }
+        elem_ty = ty_elem(iter_ty)
+        push(scopes, {})
+        scopes[len(scopes) - 1][stmt.name] = elem_ty
+        sema_stmts(stmt.body, scopes, sigs, packs, fn, loop_depth + 1)
+        pop(scopes)
+    } else if stmt.kind == "Break" {
+        if loop_depth == 0 {
+            sema_fail(fn.file, stmt.line, stmt.col, "'break' used outside of a loop")
+        }
+    } else if stmt.kind == "Continue" {
+        if loop_depth == 0 {
+            sema_fail(fn.file, stmt.line, stmt.col, "'continue' used outside of a loop")
+        }
+    } else if stmt.kind == "IndexAssign" {
+        target_ty = sema_expr(stmt.exprs[0], "", scopes, sigs, packs, fn)
+        if ty_is_list(target_ty) {
+            elem = ty_elem(target_ty)
+            index_ty = sema_expr(stmt.exprs[1], "int", scopes, sigs, packs, fn)
+            if index_ty != "int" {
+                sema_fail(fn.file, stmt.line, stmt.col, "list index must be int, but got '" + index_ty + "'")
+            }
+            value_ty = sema_expr(stmt.exprs[2], elem, scopes, sigs, packs, fn)
+            if value_ty != elem {
+                sema_fail(fn.file, stmt.line, stmt.col, "list element type is '" + elem + "', but value is '" + value_ty + "'")
+            }
+        } else if ty_is_map(target_ty) {
+            val = ty_map_val(target_ty)
+            index_ty = sema_expr(stmt.exprs[1], "str", scopes, sigs, packs, fn)
+            if index_ty != "str" {
+                sema_fail(fn.file, stmt.line, stmt.col, "map key must be str, but got '" + index_ty + "'")
+            }
+            value_ty = sema_expr(stmt.exprs[2], val, scopes, sigs, packs, fn)
+            if value_ty != val {
+                sema_fail(fn.file, stmt.line, stmt.col, "map value type is '" + val + "', but value is '" + value_ty + "'")
+            }
+        } else {
+            sema_fail(fn.file, stmt.line, stmt.col, "cannot index a value of type '" + target_ty + "'")
+        }
+    } else if stmt.kind == "FieldAssign" {
+        target_ty = sema_expr(stmt.exprs[0], "", scopes, sigs, packs, fn)
+        if not has(packs, target_ty) {
+            sema_fail(fn.file, stmt.line, stmt.col, "cannot assign field '" + stmt.name + "' on a value of type '" + target_ty + "'")
+        }
+        info = packs[target_ty]
+        field_index = sema_field_index(info, stmt.name)
+        if field_index < 0 {
+            sema_fail(fn.file, stmt.line, stmt.col, "pack '" + target_ty + "' has no field '" + stmt.name + "'")
+        }
+        field_ty = info.types[field_index]
+        value_ty = sema_expr(stmt.exprs[1], field_ty, scopes, sigs, packs, fn)
+        if value_ty != field_ty {
+            sema_fail(fn.file, stmt.line, stmt.col, "field '" + stmt.name + "' of pack '" + target_ty + "' has type '" + field_ty + "', but value is '" + value_ty + "'")
+        }
+    } else if stmt.kind == "Expr" {
+        sema_expr(stmt.exprs[0], "", scopes, sigs, packs, fn)
+    }
+}
+
+sema_pack_names_of(packs: map[str, SemPackInfo]) map[str, bool] {
+    names: map[str, bool] = {}
+    for pk in keys(packs) {
+        names[pk] = true
+    }
+    return names
+}
+
+sema_field_index(info: SemPackInfo, field: str) int {
+    i = 0
+    while i < len(info.names) {
+        if info.names[i] == field {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+sema_expr(expr: Expr, expected: str, scopes: [map[str, str]], sigs: map[str, SemFnSig], packs: map[str, SemPackInfo], fn: FnDef) str {
+    if expr.kind == "Int" {
+        return "int"
+    } else if expr.kind == "Float" {
+        return "float"
+    } else if expr.kind == "Null" {
+        return "ptr"
+    } else if expr.kind == "FnPtr" {
+        if sema_lookup(expr.name, scopes) != "" {
+            sema_fail(fn.file, expr.line, expr.col, "fn_ptr cannot refer to local variable '" + expr.name + "'")
+        }
+        if not has(sigs, expr.name) {
+            sema_fail(fn.file, expr.line, expr.col, "fn_ptr refers to undefined function '" + expr.name + "'")
+        }
+        sig = sigs[expr.name]
+        if sig.is_extern {
+            sema_fail(fn.file, expr.line, expr.col, "fn_ptr cannot refer to extern function '" + expr.name + "'")
+        }
+        return "ptr"
+    } else if expr.kind == "Str" {
+        return "str"
+    } else if expr.kind == "Bool" {
+        return "bool"
+    } else if expr.kind == "Var" {
+        ty = sema_lookup(expr.name, scopes)
+        if ty == "" {
+            sema_fail(fn.file, expr.line, expr.col, "use of undeclared variable '" + expr.name + "'")
+        }
+        return ty
+    } else if expr.kind == "Call" {
+        return sema_call(expr, scopes, sigs, packs, fn)
+    } else if expr.kind == "Unary" {
+        ty = sema_expr(expr.kids[0], "", scopes, sigs, packs, fn)
+        if expr.op == "not" {
+            if ty != "bool" {
+                sema_fail(fn.file, expr.line, expr.col, "'not' requires bool, but got '" + ty + "'")
+            }
+            return "bool"
+        }
+        if ty != "int" and ty != "float" {
+            sema_fail(fn.file, expr.line, expr.col, "unary '" + expr.op + "' requires int or float, but got '" + ty + "'")
+        }
+        return ty
+    } else if expr.kind == "Binary" {
+        lhs = sema_expr(expr.kids[0], "", scopes, sigs, packs, fn)
+        rhs = sema_expr(expr.kids[1], "", scopes, sigs, packs, fn)
+        return sema_binary(expr.op, lhs, rhs, fn, expr)
+    } else if expr.kind == "ListLit" {
+        expected_elem = ""
+        if ty_is_list(expected) {
+            expected_elem = ty_elem(expected)
+        }
+        if len(expr.kids) == 0 {
+            if ty_is_list(expected) {
+                return expected
+            }
+            sema_fail(fn.file, expr.line, expr.col, "cannot infer the type of an empty list literal")
+        }
+        elem_ty = ""
+        for item in expr.kids {
+            item_expected = ""
+            if elem_ty != "" {
+                item_expected = elem_ty
+            } else if expected_elem != "" {
+                item_expected = expected_elem
+            }
+            item_ty = sema_expr(item, item_expected, scopes, sigs, packs, fn)
+            if item_ty == "void" {
+                sema_fail(fn.file, expr.line, expr.col, "void value cannot be a list element")
+            }
+            if elem_ty == "" {
+                elem_ty = item_ty
+            } else if elem_ty != item_ty {
+                sema_fail(fn.file, expr.line, expr.col, "list elements must all have the same type: '" + elem_ty + "' and '" + item_ty + "'")
+            }
+        }
+        actual = ty_list_of(elem_ty)
+        if expected != "" and actual != expected {
+            sema_fail(fn.file, expr.line, expr.col, "type mismatch: expected '" + expected + "' but got '" + actual + "'")
+        }
+        return actual
+    } else if expr.kind == "MapLit" {
+        expected_val = ""
+        if ty_is_map(expected) {
+            expected_val = ty_map_val(expected)
+        }
+        if len(expr.kids) == 0 {
+            if ty_is_map(expected) {
+                return expected
+            }
+            sema_fail(fn.file, expr.line, expr.col, "cannot infer the type of an empty map literal")
+        }
+        val_ty = ""
+        i = 0
+        while i < len(expr.kids) {
+            key_ty = sema_expr(expr.kids[i], "str", scopes, sigs, packs, fn)
+            if key_ty != "str" {
+                sema_fail(fn.file, expr.line, expr.col, "map keys must be str, but got '" + key_ty + "'")
+            }
+            value_expected = ""
+            if val_ty != "" {
+                value_expected = val_ty
+            } else if expected_val != "" {
+                value_expected = expected_val
+            }
+            value_ty = sema_expr(expr.entries[i], value_expected, scopes, sigs, packs, fn)
+            if value_ty == "void" {
+                sema_fail(fn.file, expr.line, expr.col, "void value cannot be a map value")
+            }
+            if val_ty == "" {
+                val_ty = value_ty
+            } else if val_ty != value_ty {
+                sema_fail(fn.file, expr.line, expr.col, "map values must all have the same type: '" + val_ty + "' and '" + value_ty + "'")
+            }
+            i = i + 1
+        }
+        actual = ty_map_of(val_ty)
+        if expected != "" and actual != expected {
+            sema_fail(fn.file, expr.line, expr.col, "type mismatch: expected '" + expected + "' but got '" + actual + "'")
+        }
+        return actual
+    } else if expr.kind == "Field" {
+        target_ty = sema_expr(expr.kids[0], "", scopes, sigs, packs, fn)
+        if not has(packs, target_ty) {
+            sema_fail(fn.file, expr.line, expr.col, "cannot access field '" + expr.name + "' on a value of type '" + target_ty + "'")
+        }
+        info = packs[target_ty]
+        field_index = sema_field_index(info, expr.name)
+        if field_index < 0 {
+            sema_fail(fn.file, expr.line, expr.col, "pack '" + target_ty + "' has no field '" + expr.name + "'")
+        }
+        return info.types[field_index]
+    } else if expr.kind == "PackLit" {
+        return sema_pack_lit(expr, scopes, sigs, packs, fn)
+    } else if expr.kind == "Index" {
+        target_ty = sema_expr(expr.kids[0], "", scopes, sigs, packs, fn)
+        if ty_is_list(target_ty) {
+            index_ty = sema_expr(expr.kids[1], "int", scopes, sigs, packs, fn)
+            if index_ty != "int" {
+                sema_fail(fn.file, expr.line, expr.col, "list index must be int, but got '" + index_ty + "'")
+            }
+            return ty_elem(target_ty)
+        } else if ty_is_map(target_ty) {
+            index_ty = sema_expr(expr.kids[1], "str", scopes, sigs, packs, fn)
+            if index_ty != "str" {
+                sema_fail(fn.file, expr.line, expr.col, "map key must be str, but got '" + index_ty + "'")
+            }
+            return ty_map_val(target_ty)
+        }
+        sema_fail(fn.file, expr.line, expr.col, "cannot index a value of type '" + target_ty + "'")
+    }
+    return "void"
+}
+
+sema_pack_lit(expr: Expr, scopes: [map[str, str]], sigs: map[str, SemFnSig], packs: map[str, SemPackInfo], fn: FnDef) str {
+    if not has(packs, expr.name) {
+        sema_fail(fn.file, expr.line, expr.col, "undefined pack type '" + expr.name + "'")
+    }
+    info = packs[expr.name]
+    provided: map[str, bool] = {}
+    for fname in expr.names {
+        if sema_field_index(info, fname) < 0 {
+            sema_fail(fn.file, expr.line, expr.col, "pack '" + expr.name + "' has no field '" + fname + "'")
+        }
+        if has(provided, fname) {
+            sema_fail(fn.file, expr.line, expr.col, "field '" + fname + "' is specified more than once")
+        }
+        provided[fname] = true
+    }
+    i = 0
+    while i < len(info.names) {
+        fname = info.names[i]
+        field_ty = info.types[i]
+        if not has(provided, fname) {
+            sema_fail(fn.file, expr.line, expr.col, "missing field '" + fname + "' for pack '" + expr.name + "'")
+        }
+        value_index = sema_name_index(expr.names, fname)
+        value_ty = sema_expr(expr.kids[value_index], field_ty, scopes, sigs, packs, fn)
+        if value_ty != field_ty {
+            sema_fail(fn.file, expr.line, expr.col, "field '" + fname + "' of pack '" + expr.name + "' has type '" + field_ty + "', but value is '" + value_ty + "'")
+        }
+        i = i + 1
+    }
+    return expr.name
+}
+
+sema_name_index(names: [str], target: str) int {
+    i = 0
+    while i < len(names) {
+        if names[i] == target {
+            return i
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+sema_binary(op: str, lhs: str, rhs: str, fn: FnDef, expr: Expr) str {
+    if op == "+" {
+        if lhs == "int" and rhs == "int" {
+            return "int"
+        }
+        if lhs == "float" and rhs == "float" {
+            return "float"
+        }
+        if lhs == "str" and rhs == "str" {
+            return "str"
+        }
+        sema_binary_mismatch(op, lhs, rhs, fn, expr)
+    } else if op == "-" or op == "*" or op == "/" {
+        if lhs == "int" and rhs == "int" {
+            return "int"
+        }
+        if lhs == "float" and rhs == "float" {
+            return "float"
+        }
+        sema_binary_mismatch(op, lhs, rhs, fn, expr)
+    } else if op == "%" or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" {
+        if lhs == "int" and rhs == "int" {
+            return "int"
+        }
+        sema_binary_mismatch(op, lhs, rhs, fn, expr)
+    } else if op == "<" or op == "<=" or op == ">" or op == ">=" {
+        if (lhs == "int" and rhs == "int") or (lhs == "float" and rhs == "float") {
+            return "bool"
+        }
+        sema_binary_mismatch(op, lhs, rhs, fn, expr)
+    } else if op == "==" or op == "!=" {
+        if lhs == rhs and (lhs == "int" or lhs == "float" or lhs == "bool" or lhs == "str" or lhs == "ptr") {
+            return "bool"
+        }
+        sema_binary_mismatch(op, lhs, rhs, fn, expr)
+    } else if op == "and" or op == "or" {
+        if lhs == "bool" and rhs == "bool" {
+            return "bool"
+        }
+        sema_binary_mismatch(op, lhs, rhs, fn, expr)
+    }
+    return "void"
+}
+
+sema_binary_mismatch(op: str, lhs: str, rhs: str, fn: FnDef, expr: Expr) {
+    sema_fail(fn.file, expr.line, expr.col, "operator '" + op + "' cannot be applied to '" + lhs + "' and '" + rhs + "'")
+}
+
+sema_call(expr: Expr, scopes: [map[str, str]], sigs: map[str, SemFnSig], packs: map[str, SemPackInfo], fn: FnDef) str {
+    name = expr.name
+    arglist = expr.kids
+    if name == "len" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if ty == "str" or ty_is_list(ty) or ty_is_map(ty) {
+            return "int"
+        }
+        sema_fail(fn.file, expr.line, expr.col, "'len' expects str, list or map, but got '" + ty + "'")
+    } else if name == "contains" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        return "bool"
+    } else if name == "to_str" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if ty != "int" and ty != "float" {
+            sema_fail(fn.file, expr.line, expr.col, "'to_str' expects int or float, but got '" + ty + "'")
+        }
+        return "str"
+    } else if name == "to_float" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if ty != "int" and ty != "str" {
+            sema_fail(fn.file, expr.line, expr.col, "'to_float' expects int or str, but got '" + ty + "'")
+        }
+        return "float"
+    } else if name == "push" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        list_ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not ty_is_list(list_ty) {
+            sema_fail(fn.file, expr.line, expr.col, "'push' expects a list as first argument, but got '" + list_ty + "'")
+        }
+        sema_need_type(arglist[1], ty_elem(list_ty), scopes, sigs, packs, fn)
+        return "void"
+    } else if name == "pop" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        list_ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not ty_is_list(list_ty) {
+            sema_fail(fn.file, expr.line, expr.col, "'pop' expects a list, but got '" + list_ty + "'")
+        }
+        return ty_elem(list_ty)
+    } else if name == "has" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        map_ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not ty_is_map(map_ty) {
+            sema_fail(fn.file, expr.line, expr.col, "'has' expects a map as first argument, but got '" + map_ty + "'")
+        }
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        return "bool"
+    } else if name == "keys" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        map_ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not ty_is_map(map_ty) {
+            sema_fail(fn.file, expr.line, expr.col, "'keys' expects a map, but got '" + map_ty + "'")
+        }
+        return "[str]"
+    } else if name == "split" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        return "[str]"
+    } else if name == "range" {
+        if len(arglist) < 1 or len(arglist) > 2 {
+            sema_fail(fn.file, expr.line, expr.col, "function 'range' expects 1 or 2 argument(s), but " + to_str(len(arglist)) + " given")
+        }
+        for arg in arglist {
+            sema_need_type(arg, "int", scopes, sigs, packs, fn)
+        }
+        return "[int]"
+    } else if name == "args" {
+        sema_need_arity(name, 0, arglist, fn, expr)
+        return "[str]"
+    } else if name == "read_stdin" {
+        sema_need_arity(name, 0, arglist, fn, expr)
+        return "str"
+    } else if name == "env" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "exit" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "int", scopes, sigs, packs, fn)
+        return "void"
+    } else if name == "read_file" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "write_file" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        return "void"
+    } else if name == "file_exists" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "bool"
+    } else if name == "read_lines" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "[str]"
+    } else if name == "eprint" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not (ty == "int" or ty == "bool" or ty == "str" or ty == "float" or ty == "ptr") {
+            sema_fail(fn.file, expr.line, expr.col, "'eprint' cannot print a value of type '" + ty + "'")
+        }
+        return "void"
+    } else if name == "exec" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "exec_code" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "int"
+    } else if name == "trim" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "starts_with" or name == "ends_with" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        return "bool"
+    } else if name == "replace" {
+        sema_need_arity(name, 3, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[2], "str", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "to_int" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if ty != "str" and ty != "float" and ty != "ptr" {
+            sema_fail(fn.file, expr.line, expr.col, "'to_int' expects str, float or ptr, but got '" + ty + "'")
+        }
+        return "int"
+    } else if name == "json_get" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "json_has" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "str", scopes, sigs, packs, fn)
+        return "bool"
+    } else if name == "json_array" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "[str]"
+    } else if name == "json_encode_map" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "map[str,str]", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "char_at" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "int", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "substr" {
+        sema_need_arity(name, 3, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "int", scopes, sigs, packs, fn)
+        sema_need_type(arglist[2], "int", scopes, sigs, packs, fn)
+        return "str"
+    } else if name == "free_list" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not ty_is_list(ty) {
+            sema_fail(fn.file, expr.line, expr.col, "'free_list' expects a list, but got '" + ty + "'")
+        }
+        return "void"
+    } else if name == "free_map" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not ty_is_map(ty) {
+            sema_fail(fn.file, expr.line, expr.col, "'free_map' expects a map, but got '" + ty + "'")
+        }
+        return "void"
+    } else if name == "free_pack" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        ty = sema_expr(arglist[0], "", scopes, sigs, packs, fn)
+        if not has(packs, ty) {
+            sema_fail(fn.file, expr.line, expr.col, "'free_pack' expects a pack, but got '" + ty + "'")
+        }
+        return "void"
+    } else if name == "to_ptr" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "int", scopes, sigs, packs, fn)
+        return "ptr"
+    } else if name == "load_i32" or name == "load_i64" or name == "load_ptr" or name == "load_u8" or name == "load_f64" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "ptr", scopes, sigs, packs, fn)
+        if name == "load_ptr" {
+            return "ptr"
+        }
+        if name == "load_f64" {
+            return "float"
+        }
+        return "int"
+    } else if name == "store_i32" or name == "store_i64" or name == "store_ptr" or name == "store_u8" or name == "store_f64" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "ptr", scopes, sigs, packs, fn)
+        if name == "store_ptr" {
+            sema_need_type(arglist[1], "ptr", scopes, sigs, packs, fn)
+        } else if name == "store_f64" {
+            sema_need_type(arglist[1], "float", scopes, sigs, packs, fn)
+        } else {
+            sema_need_type(arglist[1], "int", scopes, sigs, packs, fn)
+        }
+        return "void"
+    } else if name == "ptr_add" {
+        sema_need_arity(name, 2, arglist, fn, expr)
+        sema_need_type(arglist[0], "ptr", scopes, sigs, packs, fn)
+        sema_need_type(arglist[1], "int", scopes, sigs, packs, fn)
+        return "ptr"
+    }
+
+    if not has(sigs, name) {
+        sema_fail(fn.file, expr.line, expr.col, "call to undefined function '" + name + "'")
+    }
+    sig = sigs[name]
+    if len(sig.params) != len(arglist) {
+        sema_fail(fn.file, expr.line, expr.col, "function '" + name + "' expects " + to_str(len(sig.params)) + " argument(s), but " + to_str(len(arglist)) + " given")
+    }
+    i = 0
+    while i < len(arglist) {
+        sema_need_type(arglist[i], sig.params[i], scopes, sigs, packs, fn)
+        i = i + 1
+    }
+    return sig.ret
+}
+
+sema_need_arity(name: str, want: int, arglist: [Expr], fn: FnDef, expr: Expr) {
+    if len(arglist) != want {
+        sema_fail(fn.file, expr.line, expr.col, "function '" + name + "' expects " + to_str(want) + " argument(s), but " + to_str(len(arglist)) + " given")
+    }
+}
+
+sema_need_type(arg: Expr, want: str, scopes: [map[str, str]], sigs: map[str, SemFnSig], packs: map[str, SemPackInfo], fn: FnDef) {
+    ty = sema_expr(arg, want, scopes, sigs, packs, fn)
+    if ty != want {
+        sema_fail(fn.file, arg.line, arg.col, "expected '" + want + "' but got '" + ty + "'")
+    }
+}

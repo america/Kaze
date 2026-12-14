@@ -1,0 +1,37 @@
+// M16c sample: C header queries from Kaze programs
+// (cinclude + c_const / c_sizeof / c_alignof / c_offsetof / c_member_size).
+// Stage 1（kaze1）の機能です。Stage 0（Rust 版 kaze）は cinclude を受け付けません。
+// トップレベルの cinclude の探索は -I だけで既定のパスはありません。ヘッダの内側の
+// #include が引く gcc 内蔵ヘッダ（stddef.h など）は、前処理の探索列の末尾に gcc の
+// include ディレクトリを補って自動で解決します。stddef.h などを直接 cinclude する
+// ときだけ $(gcc -print-file-name=include) の -I が要ります。
+//
+//   ./target/debug/kaze selfhost/main.kz -o kaze1
+//   ./kaze1 examples/m16c_cheader.kz -I /usr/include -o m16c
+//   ./m16c
+
+cinclude "time.h"
+cinclude "signal.h"
+cinclude "linux/input-event-codes.h"
+
+main() {
+    // c_const: #define のオブジェクトマクロを先に、無ければ enum の列挙子
+    // （Linux x86_64: 1 / 2 / 15 / 272 = 0x110）
+    print(c_const("CLOCK_MONOTONIC"))
+    print(c_const("SIGINT"))
+    print(c_const("SIGTERM"))
+    print(c_const("BTN_LEFT"))
+
+    // c_sizeof / c_alignof / c_offsetof / c_member_size。
+    // struct timespec は 16 バイト・整列 8、tv_nsec はオフセット 8・幅 8
+    print(c_sizeof("struct timespec"))
+    print(c_alignof("struct timespec"))
+    print(c_offsetof("struct timespec", "tv_nsec"))
+    print(c_member_size("struct timespec", "tv_sec"))
+
+    // クエリはコンパイル時に整数リテラルへ畳み込まれるので、式のどこにでも書ける
+    print(c_const("SIGINT") + c_const("SIGTERM"))
+    if c_const("BTN_LEFT") > 0 {
+        print("BTN_LEFT = " + to_str(c_const("BTN_LEFT")))
+    }
+}

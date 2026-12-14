@@ -1,0 +1,14 @@
+// M5 sample: strings, bool, logical operators and builtins
+greet(name: str, excited: bool) str {
+    if excited {
+        return "Hello, " + name + "!"
+    }
+    return "Hello, " + name
+}
+
+main() {
+    print(greet("Kaze", true))
+    print("len=" + to_str(len("kaze")))
+    print(contains("hello kaze", "kaze"))
+    return 0
+}

@@ -1,0 +1,2568 @@
+// M16b: C ヘッダのパーサと System V ABI (x86_64) の配置計算。
+// 入力は selfhost/cpp.kz の collect モードが作る展開済みトークン列。
+// クエリ (sizeof / offsetof / 定数) を評価して 10 進で 1 行ずつ出力する。
+
+use "cpp.kz"
+
+// クエリのエラー位置（マクロ本体の評価エラーもクエリの位置で出す）。
+g_query_file: str = ""
+g_query_line: int = 0
+
+// 解析の中間データ。
+pack CType {
+    kind: str
+    text: str
+    stars: int
+    dims: [[CTok]]
+}
+
+pack CMember {
+    name: str
+    ty: CType
+    bits: int
+    align_attr: int
+    // メンバー単位の __attribute__((packed))。
+    packed: bool
+    // 定義時点の #pragma pack(n)。0 = 制限なし。
+    pack_attr: int
+    file: str
+    line: int
+}
+
+pack CField {
+    offset: int
+    ty: CType
+    bitfield: bool
+}
+
+pack CStruct {
+    kind: str
+    tag: str
+    members: [CMember]
+    packed: bool
+    align_attr: int
+    file: str
+    line: int
+    size: int
+    align: int
+    lookup: map[str, CField]
+}
+
+pack CUnit {
+    structs: [CStruct]
+    tags: map[str, int]
+    typedefs: map[str, CType]
+    consts: map[str, int]
+}
+
+pack CSpecRes {
+    ty: CType
+    next: int
+}
+
+pack CEvalRes {
+    v: int
+    next: int
+}
+
+pack CAttrRes {
+    next: int
+    packed: bool
+    align: int
+}
+
+pack CDeclOp {
+    kind: str
+    dims: [CTok]
+}
+
+pack CDecl {
+    ops: [CDeclOp]
+    name: str
+    next: int
+    // 宣言子の前・ポインタの後に書かれた aligned(N)。
+    align: int
+}
+
+pack CMemberInfo {
+    size: int
+    align: int
+}
+
+// ---- エラー ----
+
+cparse_err(file: str, line: int, msg: str) {
+    eprint("kaze-cparse: " + file + ":" + to_str(line) + ": " + msg)
+    exit(1)
+}
+
+// ---- 文字判定 ----
+
+cparse_is_digit(ch: str) bool {
+    return contains("0123456789", ch)
+}
+
+cparse_is_ident_start(ch: str) bool {
+    return contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", ch)
+}
+
+cparse_is_ident(text: str) bool {
+    if len(text) == 0 {
+        return false
+    }
+    if not cparse_is_ident_start(char_at(text, 0)) {
+        return false
+    }
+    i = 1
+    while i < len(text) {
+        ch = char_at(text, i)
+        if not cparse_is_ident_start(ch) and not cparse_is_digit(ch) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// 整数リテラル全体（10/16/8/2 進 + 整数の接尾辞）だけを受け付ける。
+// `1.5` や `1e3` のような浮動小数の形は整数定数式ではない。
+cparse_is_number(text: str) bool {
+    end = len(text)
+    while end > 0 {
+        ch = char_at(text, end - 1)
+        if ch == "u" or ch == "U" or ch == "l" or ch == "L" {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if end == 0 {
+        return false
+    }
+    base = 10
+    start = 0
+    if end > 1 and char_at(text, 0) == "0" {
+        c1 = char_at(text, 1)
+        if c1 == "x" or c1 == "X" {
+            base = 16
+            start = 2
+        } else if c1 == "b" or c1 == "B" {
+            base = 2
+            start = 2
+        } else {
+            base = 8
+            start = 1
+        }
+    }
+    if start >= end {
+        return false
+    }
+    i = start
+    while i < end {
+        ch = char_at(text, i)
+        if base == 16 {
+            if not contains("0123456789abcdefABCDEF", ch) {
+                return false
+            }
+        } else if base == 8 {
+            if not contains("01234567", ch) {
+                return false
+            }
+        } else if base == 2 {
+            if ch != "0" and ch != "1" {
+                return false
+            }
+        } else if not cparse_is_digit(ch) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+cparse_is_qualifier(text: str) bool {
+    return text == "const" or text == "volatile" or text == "restrict" or text == "__restrict" or text == "__restrict__" or text == "__const" or text == "__const__" or text == "__volatile" or text == "__volatile__"
+}
+
+cparse_is_storage(text: str) bool {
+    return text == "typedef" or text == "extern" or text == "static" or text == "auto" or text == "register" or text == "inline" or text == "__inline" or text == "__inline__" or text == "_Noreturn" or text == "__extension__"
+}
+
+cparse_is_basic_word(text: str) bool {
+    if text == "void" or text == "char" or text == "short" or text == "int" or text == "long" or text == "float" or text == "double" {
+        return true
+    }
+    if text == "signed" or text == "unsigned" or text == "_Bool" or text == "__int128" {
+        return true
+    }
+    if text == "__signed__" or text == "__signed" or text == "__builtin_va_list" {
+        return true
+    }
+    if text == "_Float16" or text == "_Float32" or text == "_Float32x" or text == "_Float64" or text == "_Float64x" or text == "_Float128" {
+        return true
+    }
+    if text == "__float128" or text == "__float80" or text == "__bf16" {
+        return true
+    }
+    return false
+}
+
+cparse_is_unsupported(text: str) bool {
+    return text == "_Atomic" or text == "_Complex" or text == "_Thread_local" or text == "alignas" or text == "_Alignas" or text == "_Static_assert" or text == "_Imaginary" or text == "typeof" or text == "__typeof__" or text == "__typeof" or text == "_Generic"
+}
+
+// ---- 配置の属性エンコード（typedef の aligned(N)） ----
+
+cparse_align_prefix(text: str) int {
+    if not starts_with(text, "__align") {
+        return 0
+    }
+    i = 7
+    v = 0
+    while i < len(text) {
+        ch = char_at(text, i)
+        if ch == "|" {
+            return v
+        }
+        if not cparse_is_digit(ch) {
+            return 0
+        }
+        v = v * 10 + to_int(ch)
+        i = i + 1
+    }
+    return 0
+}
+
+cparse_strip_align(text: str) str {
+    if not starts_with(text, "__align") {
+        return text
+    }
+    i = 7
+    while i < len(text) {
+        if char_at(text, i) == "|" {
+            return substr(text, i + 1, len(text) - i - 1)
+        }
+        i = i + 1
+    }
+    return text
+}
+
+cparse_tag_id(ty: CType) int {
+    return to_int(cparse_strip_align(ty.text))
+}
+
+cparse_basic(text: str) CType {
+    return CType { kind: "basic", text: text, stars: 0, dims: [] }
+}
+
+cparse_void_type() CType {
+    return CType { kind: "void", text: "void", stars: 0, dims: [] }
+}
+
+// ---- 基本型 ----
+
+cparse_basic_type(words: [str]) CType {
+    signed = false
+    unsigned = false
+    nshort = false
+    nlong = 0
+    nchar = false
+    nint = false
+    ndouble = false
+    nfloat = false
+    nvoid = false
+    nbool = false
+    nint128 = false
+    nva = false
+    special = ""
+    for w in words {
+        if w == "signed" or w == "__signed__" or w == "__signed" {
+            signed = true
+        } else if w == "unsigned" {
+            unsigned = true
+        } else if w == "short" {
+            nshort = true
+        } else if w == "long" {
+            nlong = nlong + 1
+        } else if w == "char" {
+            nchar = true
+        } else if w == "int" {
+            nint = true
+        } else if w == "double" {
+            ndouble = true
+        } else if w == "float" {
+            nfloat = true
+        } else if w == "void" {
+            nvoid = true
+        } else if w == "_Bool" {
+            nbool = true
+        } else if w == "__int128" {
+            nint128 = true
+        } else if w == "__builtin_va_list" {
+            nva = true
+        } else {
+            special = w
+        }
+    }
+    if special != "" {
+        return cparse_basic(special)
+    }
+    if nva {
+        return cparse_basic("va_list")
+    }
+    if nvoid {
+        return cparse_void_type()
+    }
+    if nbool {
+        return cparse_basic("_Bool")
+    }
+    if nchar {
+        if unsigned {
+            return cparse_basic("unsigned char")
+        }
+        if signed {
+            return cparse_basic("signed char")
+        }
+        return cparse_basic("char")
+    }
+    if nshort {
+        if unsigned {
+            return cparse_basic("unsigned short")
+        }
+        return cparse_basic("short")
+    }
+    if ndouble {
+        if nlong > 0 {
+            return cparse_basic("long double")
+        }
+        return cparse_basic("double")
+    }
+    if nfloat {
+        return cparse_basic("float")
+    }
+    if nint128 {
+        if unsigned {
+            return cparse_basic("unsigned __int128")
+        }
+        return cparse_basic("__int128")
+    }
+    if nlong >= 2 {
+        if unsigned {
+            return cparse_basic("unsigned long long")
+        }
+        return cparse_basic("long long")
+    }
+    if nlong == 1 {
+        if unsigned {
+            return cparse_basic("unsigned long")
+        }
+        return cparse_basic("long")
+    }
+    if unsigned {
+        return cparse_basic("unsigned int")
+    }
+    return cparse_basic("int")
+}
+
+cparse_basic_size(text: str) int {
+    if text == "_Bool" or text == "char" or text == "signed char" or text == "unsigned char" {
+        return 1
+    }
+    if text == "short" or text == "unsigned short" {
+        return 2
+    }
+    if text == "int" or text == "unsigned int" {
+        return 4
+    }
+    if text == "long" or text == "unsigned long" or text == "long long" or text == "unsigned long long" {
+        return 8
+    }
+    if text == "__int128" or text == "unsigned __int128" {
+        return 16
+    }
+    if text == "__ptr" {
+        return 8
+    }
+    if text == "__func" {
+        return 1
+    }
+    if text == "float" or text == "_Float32" {
+        return 4
+    }
+    if text == "double" or text == "_Float64" or text == "_Float32x" {
+        return 8
+    }
+    if text == "long double" or text == "_Float64x" or text == "_Float128" or text == "__float128" or text == "__float80" {
+        return 16
+    }
+    if text == "_Float16" or text == "__bf16" {
+        return 2
+    }
+    if text == "va_list" {
+        return 24
+    }
+    return 8
+}
+
+cparse_basic_align(text: str) int {
+    if text == "va_list" {
+        return 8
+    }
+    return cparse_basic_size(text)
+}
+
+// ---- 型の大きさ・整列 ----
+
+cparse_dim_product(u: CUnit, ty: CType) int {
+    product = 1
+    for d in ty.dims {
+        if len(d) == 0 {
+            // トップレベルの extern/typedef では許すが、値が必要になった時点
+            // （クエリ・メンバー配置）では不完全配列として止める。
+            cparse_err(g_query_file, g_query_line, "array size is missing")
+        }
+        r = cparse_const_eval(u, d, 0)
+        if r.next != len(d) {
+            cparse_err(d[r.next].file, d[r.next].line, "invalid array size expression")
+        }
+        if r.v < 0 {
+            cparse_err(d[0].file, d[0].line, "array size is negative")
+        }
+        product = product * r.v
+    }
+    return product
+}
+
+cparse_type_size(u: CUnit, ty: CType) int {
+    elem = 0
+    if ty.kind == "void" {
+        if ty.stars == 0 {
+            cparse_err(g_query_file, g_query_line, "sizeof(void) is not valid")
+        }
+        elem = 8
+    } else if ty.kind == "basic" {
+        if ty.stars > 0 {
+            elem = 8
+        } else {
+            elem = cparse_basic_size(cparse_strip_align(ty.text))
+        }
+    } else if ty.kind == "tag" {
+        if ty.stars > 0 {
+            elem = 8
+        } else {
+            id = cparse_tag_id(ty)
+            if id < 0 {
+                elem = 4
+            } else {
+                s = u.structs[id]
+                if s.align < 0 {
+                    ef = s.file
+                    el = s.line
+                    if g_query_file != "" {
+                        ef = g_query_file
+                        el = g_query_line
+                    }
+                    cparse_err(ef, el, "type '" + s.kind + " " + s.tag + "' is incomplete")
+                }
+                cparse_layout(u, s)
+                s = u.structs[id]
+                elem = s.size
+            }
+        }
+    } else {
+        elem = 8
+    }
+    return elem * cparse_dim_product(u, ty)
+}
+
+cparse_type_align(u: CUnit, ty: CType) int {
+    extra = cparse_align_prefix(ty.text)
+    a = 1
+    if ty.stars > 0 {
+        a = 8
+    } else if ty.kind == "void" {
+        a = 1
+    } else if ty.kind == "basic" {
+        a = cparse_basic_align(cparse_strip_align(ty.text))
+    } else if ty.kind == "tag" {
+        id = cparse_tag_id(ty)
+        if id < 0 {
+            a = 4
+        } else {
+            s = u.structs[id]
+            if s.align < 0 {
+                ef = s.file
+                el = s.line
+                if g_query_file != "" {
+                    ef = g_query_file
+                    el = g_query_line
+                }
+                cparse_err(ef, el, "type '" + s.kind + " " + s.tag + "' is incomplete")
+            }
+            cparse_layout(u, s)
+            s = u.structs[id]
+            a = s.align
+        }
+    }
+    if extra > a {
+        a = extra
+    }
+    return a
+}
+
+cparse_type_equal(u: CUnit, a: CType, b: CType) bool {
+    if a.kind != b.kind or a.text != b.text or a.stars != b.stars {
+        return false
+    }
+    if len(a.dims) != len(b.dims) {
+        return false
+    }
+    i = 0
+    while i < len(a.dims) {
+        da = a.dims[i]
+        db = b.dims[i]
+        if len(da) == 0 or len(db) == 0 {
+            if len(da) != len(db) {
+                return false
+            }
+        } else {
+            // 次元は字面でなく整数定数式の値で比べる（A[2+1] と A[3] は同一型）。
+            ra = cparse_const_eval(u, da, 0)
+            rb = cparse_const_eval(u, db, 0)
+            if ra.next != len(da) or rb.next != len(db) {
+                return false
+            }
+            if ra.v != rb.v {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+cparse_type_with_align(ty: CType, n: int) CType {
+    if n <= 0 {
+        return ty
+    }
+    best = n
+    base = ty.text
+    old = cparse_align_prefix(base)
+    if old > best {
+        best = old
+    }
+    if old > 0 {
+        base = cparse_strip_align(base)
+    }
+    return CType {
+        kind: ty.kind,
+        text: "__align" + to_str(best) + "|" + base,
+        stars: ty.stars,
+        dims: ty.dims
+    }
+}
+
+// 配列の大きさを解析時に検証する（sizeof(式) などを入力の位置で止める）。
+// 空の次元（不完全配列）はトップレベルの extern/typedef では正当なので、
+// メンバー宣言の文脈で別に検査する（F-5）。
+cparse_validate_type(u: CUnit, ty: CType, file: str, line: int) {
+    for d in ty.dims {
+        if len(d) == 0 {
+            continue
+        }
+        r = cparse_const_eval(u, d, 0)
+        if r.next != len(d) {
+            cparse_err(d[r.next].file, d[r.next].line, "invalid array size expression")
+        }
+        if r.v < 0 {
+            cparse_err(d[0].file, d[0].line, "array size is negative")
+        }
+    }
+}
+
+// 構造体メンバーの型だけ、空の次元を柔軟配列メンバーとして拒否する。
+cparse_validate_member_type(u: CUnit, ty: CType, file: str, line: int) {
+    for d in ty.dims {
+        if len(d) == 0 {
+            cparse_err(file, line, "flexible array member is not supported")
+        }
+    }
+    cparse_validate_type(u, ty, file, line)
+}
+
+// ---- declarator の型適用 ----
+
+cparse_apply_ptr(ty: CType) CType {
+    if len(ty.dims) > 0 {
+        return cparse_basic("__ptr")
+    }
+    return CType { kind: ty.kind, text: ty.text, stars: ty.stars + 1, dims: ty.dims }
+}
+
+cparse_apply_array(ty: CType, dim: [CTok]) CType {
+    dims: [[CTok]] = []
+    for d in ty.dims {
+        push(dims, d)
+    }
+    push(dims, dim)
+    return CType { kind: ty.kind, text: ty.text, stars: ty.stars, dims: dims }
+}
+
+cparse_tok_text_key(toks: [CTok]) str {
+    s = ""
+    i = 0
+    while i < len(toks) {
+        if i > 0 {
+            s = s + " "
+        }
+        s = s + toks[i].text
+        i = i + 1
+    }
+    return s
+}
+
+cparse_type_key(ty: CType) str {
+    key = ty.kind + ":" + cparse_strip_align(ty.text) + ":" + to_str(ty.stars)
+    for d in ty.dims {
+        key = key + "[" + cparse_tok_text_key(d) + "]"
+    }
+    return key
+}
+
+// パラメータ列を型の同一性用の署名に直す。宣言子の名前（パラメータ名）は
+// 落とし、型の鍵だけを並べる（F-C。`(int)` と `(int x)` は同一の型）。
+// 空列 `()` と `(void)` の区別は保つ（gcc も別の型として扱う）。
+cparse_func_params_key(u: CUnit, params: [CTok]) str {
+    if len(params) == 0 {
+        return ""
+    }
+    segs: [[CTok]] = []
+    cur: [CTok] = []
+    depth = 0
+    for t in params {
+        if depth == 0 and t.text == "," {
+            push(segs, cur)
+            cur = []
+            continue
+        }
+        if t.text == "(" or t.text == "[" or t.text == "{" {
+            depth = depth + 1
+        } else if t.text == ")" or t.text == "]" or t.text == "}" {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        }
+        push(cur, t)
+    }
+    push(segs, cur)
+    parts: [str] = []
+    for seg in segs {
+        if len(seg) == 0 {
+            push(parts, "")
+            continue
+        }
+        if len(seg) == 1 and (seg[0].text == "void" or seg[0].text == "...") {
+            push(parts, seg[0].text)
+            continue
+        }
+        r = cparse_spec(u, seg, 0)
+        d = cparse_declarator(u, seg, r.next)
+        q = d.next
+        while q < len(seg) and (seg[q].text == "__attribute__" or seg[q].text == "__attribute") {
+            aq = cparse_attrs(u, seg, q)
+            q = aq.next
+        }
+        ty = cparse_apply_decl(u, r.ty, d.ops)
+        key = cparse_type_key(ty)
+        // 解釈し切れなかったトークンは字面のまま残す（黙って同一視しない）。
+        if q < len(seg) {
+            rest: [CTok] = []
+            j = q
+            while j < len(seg) {
+                push(rest, seg[j])
+                j = j + 1
+            }
+            key = key + " " + cparse_tok_text_key(rest)
+        }
+        push(parts, key)
+    }
+    s = ""
+    i = 0
+    while i < len(parts) {
+        if i > 0 {
+            s = s + ","
+        }
+        s = s + parts[i]
+        i = i + 1
+    }
+    return s
+}
+
+cparse_apply_func(u: CUnit, ty: CType, params: [CTok]) CType {
+    // 戻り値型とパラメータ列の型を型の同一性に残す。
+    sig = cparse_type_key(ty) + "(" + cparse_func_params_key(u, params) + ")"
+    return cparse_basic("__func|" + sig)
+}
+
+cparse_apply_decl(u: CUnit, base: CType, ops: [CDeclOp]) CType {
+    ty = base
+    i = len(ops) - 1
+    while i >= 0 {
+        op = ops[i]
+        if op.kind == "ptr" {
+            ty = cparse_apply_ptr(ty)
+        } else if op.kind == "array" {
+            ty = cparse_apply_array(ty, op.dims)
+        } else if op.kind == "func" {
+            ty = cparse_apply_func(u, ty, op.dims)
+        }
+        i = i - 1
+    }
+    return ty
+}
+
+// ---- #pragma pack の状態（CUnit.consts の予約キーに持つ） ----
+
+cparse_pack_cur(u: CUnit) int {
+    if has(u.consts, "@@pack_cur") {
+        return u.consts["@@pack_cur"]
+    }
+    return 0
+}
+
+cparse_pack_set(u: CUnit, n: int) {
+    u.consts["@@pack_cur"] = n
+}
+
+cparse_pack_len(u: CUnit) int {
+    if has(u.consts, "@@pack_len") {
+        return u.consts["@@pack_len"]
+    }
+    return 0
+}
+
+cparse_pack_push(u: CUnit, cur: int) {
+    n = cparse_pack_len(u)
+    u.consts["@@pack_s" + to_str(n)] = cur
+    u.consts["@@pack_len"] = n + 1
+}
+
+cparse_pack_pop(u: CUnit) {
+    n = cparse_pack_len(u)
+    if n <= 0 {
+        return
+    }
+    v = u.consts["@@pack_s" + to_str(n - 1)]
+    u.consts["@@pack_cur"] = v
+    u.consts["@@pack_len"] = n - 1
+}
+
+cparse_pack_number(text: str, tok: CTok) int {
+    if len(text) == 0 {
+        cparse_err(tok.file, tok.line, "invalid #pragma pack argument")
+    }
+    i = 0
+    while i < len(text) {
+        if not cparse_is_digit(char_at(text, i)) {
+            cparse_err(tok.file, tok.line, "invalid #pragma pack argument '" + text + "'")
+        }
+        i = i + 1
+    }
+    n = to_int(text)
+    if n != 1 and n != 2 and n != 4 and n != 8 and n != 16 {
+        cparse_err(tok.file, tok.line, "invalid #pragma pack alignment '" + text + "'")
+    }
+    return n
+}
+
+cparse_pragma_tok(u: CUnit, tok: CTok) {
+    lines = cpp_tokenize(tok.text)
+    if len(lines) == 0 {
+        return
+    }
+    toks = lines[0].toks
+    vals: [str] = []
+    for t in toks {
+        push(vals, t.text)
+    }
+    // pack 以外の pragma は読み飛ばす（#pragma packed など。F-6）。
+    if len(vals) == 0 or vals[0] != "pack" {
+        return
+    }
+    if len(vals) < 2 or vals[1] != "(" {
+        cparse_err(tok.file, tok.line, "invalid #pragma pack")
+    }
+    if len(vals) == 3 and vals[2] == ")" {
+        cparse_pack_set(u, 0)
+        return
+    }
+    if len(vals) < 4 {
+        cparse_err(tok.file, tok.line, "invalid #pragma pack argument")
+    }
+    cur = cparse_pack_cur(u)
+    head = vals[2]
+    if head == "push" {
+        if len(vals) == 4 {
+            cparse_pack_push(u, cur)
+            return
+        }
+        if len(vals) == 6 and vals[3] == "," and vals[5] == ")" {
+            n = cparse_pack_number(vals[4], tok)
+            cparse_pack_push(u, cur)
+            cparse_pack_set(u, n)
+            return
+        }
+        cparse_err(tok.file, tok.line, "invalid #pragma pack argument")
+    }
+    if head == "pop" {
+        if len(vals) == 4 {
+            cparse_pack_pop(u)
+            return
+        }
+        // pack(pop, n) は設計 D7 の 5 形式に無いのでエラー（F-1）。
+        cparse_err(tok.file, tok.line, "invalid #pragma pack argument")
+    }
+    if len(vals) != 4 or vals[3] != ")" {
+        cparse_err(tok.file, tok.line, "invalid #pragma pack argument")
+    }
+    n = cparse_pack_number(head, tok)
+    cparse_pack_set(u, n)
+}
+
+// ---- 属性 ----
+
+cparse_attr_one(u: CUnit, toks: [CTok], start: int, stop: int) CAttrRes {
+    packed = false
+    align = 0
+    if start >= stop {
+        return CAttrRes { next: stop, packed: false, align: 0 }
+    }
+    name = toks[start].text
+    if name == "packed" or name == "packed__" or name == "__packed__" or name == "__packed" {
+        packed = true
+    }
+    if name == "aligned" or name == "aligned__" or name == "__aligned__" or name == "__aligned" {
+        i = start + 1
+        if i < stop and toks[i].text == "(" {
+            r = cparse_const_eval(u, toks, i + 1)
+            if r.v > align {
+                align = r.v
+            }
+        } else {
+            align = 16
+        }
+    }
+    return CAttrRes { next: stop, packed: packed, align: align }
+}
+
+cparse_attrs(u: CUnit, toks: [CTok], pos: int) CAttrRes {
+    p = pos
+    packed = false
+    align = 0
+    while p < len(toks) and (toks[p].text == "__attribute__" or toks[p].text == "__attribute") {
+        p = p + 1
+        if p >= len(toks) or toks[p].text != "(" {
+            return CAttrRes { next: p, packed: packed, align: align }
+        }
+        p = p + 1
+        has_inner = false
+        if p < len(toks) and toks[p].text == "(" {
+            has_inner = true
+            p = p + 1
+        }
+        seg_start = p
+        depth = 0
+        while p < len(toks) {
+            t = toks[p].text
+            if t == "(" {
+                depth = depth + 1
+            } else if t == ")" {
+                if depth == 0 {
+                    break
+                }
+                depth = depth - 1
+            }
+            p = p + 1
+        }
+        inner_end = p
+        s = seg_start
+        depth2 = 0
+        q = seg_start
+        while q < inner_end {
+            t = toks[q].text
+            if t == "(" {
+                depth2 = depth2 + 1
+            } else if t == ")" {
+                depth2 = depth2 - 1
+            } else if t == "," and depth2 == 0 {
+                one = cparse_attr_one(u, toks, s, q)
+                if one.packed {
+                    packed = true
+                }
+                if one.align > align {
+                    align = one.align
+                }
+                s = q + 1
+            }
+            q = q + 1
+        }
+        if s < inner_end {
+            one = cparse_attr_one(u, toks, s, inner_end)
+            if one.packed {
+                packed = true
+            }
+            if one.align > align {
+                align = one.align
+            }
+        }
+        p = p + 1
+        if has_inner and p < len(toks) and toks[p].text == ")" {
+            p = p + 1
+        }
+    }
+    return CAttrRes { next: p, packed: packed, align: align }
+}
+
+// struct/union の参照で packed の走査を始める位置。gcc は struct キーワードと
+// タグの間の属性を参照では無視するので、走査はタグの後から始める（F-A）。
+cparse_packed_scan_start(toks: [CTok], start: int, stop: int) int {
+    p = start
+    while p < stop {
+        t = toks[p].text
+        if t == "struct" or t == "union" {
+            q = p + 1
+            while q < stop and (toks[q].text == "__attribute__" or toks[q].text == "__attribute") {
+                q = q + 1
+                if q < stop and toks[q].text == "(" {
+                    depth = 0
+                    while q < stop {
+                        u2 = toks[q].text
+                        if u2 == "(" {
+                            depth = depth + 1
+                        } else if u2 == ")" {
+                            depth = depth - 1
+                            if depth == 0 {
+                                q = q + 1
+                                break
+                            }
+                        }
+                        q = q + 1
+                    }
+                }
+            }
+            if q < stop and cparse_is_ident(toks[q].text) {
+                q = q + 1
+            }
+            return q
+        }
+        p = p + 1
+    }
+    return start
+}
+
+// 型指定子の範囲 [start, stop) に現れる __attribute__((packed)) を探す。
+// cparse_spec は整列だけを返すため、宣言子より前（型の前後）に書かれた
+// packed をメンバーへ引き継ぐために使う（F-2）。構造体本体の内側は見ない。
+cparse_packed_in_range(toks: [CTok], start: int, stop: int) bool {
+    p = start
+    brace = 0
+    while p < stop {
+        t = toks[p].text
+        if t == "{" {
+            brace = brace + 1
+            p = p + 1
+            continue
+        }
+        if t == "}" {
+            if brace > 0 {
+                brace = brace - 1
+            }
+            p = p + 1
+            continue
+        }
+        if brace == 0 and (t == "__attribute__" or t == "__attribute") and p + 1 < stop and toks[p + 1].text == "(" {
+            q = p + 1
+            depth = 0
+            while q < stop {
+                u = toks[q].text
+                if u == "(" {
+                    depth = depth + 1
+                } else if u == ")" {
+                    depth = depth - 1
+                    if depth == 0 {
+                        q = q + 1
+                        break
+                    }
+                } else if u == "packed" or u == "packed__" or u == "__packed__" or u == "__packed" {
+                    return true
+                }
+                q = q + 1
+            }
+            p = q
+            continue
+        }
+        p = p + 1
+    }
+    return false
+}
+
+cparse_skip_asm(toks: [CTok], pos: int) int {
+    p = pos
+    if p >= len(toks) {
+        return p
+    }
+    t = toks[p].text
+    if t != "__asm__" and t != "__asm" and t != "asm" {
+        return p
+    }
+    p = p + 1
+    while p < len(toks) {
+        q = toks[p].text
+        if q == "volatile" or q == "__volatile__" or q == "__volatile" or q == "goto" or q == "inline" {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    if p < len(toks) and toks[p].text == "(" {
+        depth = 0
+        while p < len(toks) {
+            q = toks[p].text
+            if q == "(" {
+                depth = depth + 1
+            } else if q == ")" {
+                depth = depth - 1
+                if depth == 0 {
+                    return p + 1
+                }
+            }
+            p = p + 1
+        }
+    }
+    return p
+}
+
+// ---- declarator ----
+
+cparse_declarator(u: CUnit, toks: [CTok], pos: int) CDecl {
+    p = pos
+    ptrs: [CDeclOp] = []
+    decl_align = 0
+    while p < len(toks) {
+        if toks[p].text == "*" {
+            push(ptrs, CDeclOp { kind: "ptr", dims: [] })
+            p = p + 1
+            while p < len(toks) {
+                t = toks[p].text
+                if cparse_is_qualifier(t) {
+                    p = p + 1
+                } else if t == "__attribute__" or t == "__attribute" {
+                    a = cparse_attrs(u, toks, p)
+                    p = a.next
+                    if a.align > decl_align {
+                        decl_align = a.align
+                    }
+                } else {
+                    break
+                }
+            }
+        } else if toks[p].text == "__attribute__" or toks[p].text == "__attribute" {
+            a = cparse_attrs(u, toks, p)
+            p = a.next
+            if a.align > decl_align {
+                decl_align = a.align
+            }
+        } else {
+            break
+        }
+    }
+
+    direct: [CDeclOp] = []
+    name = ""
+    if p < len(toks) and toks[p].text == "(" {
+        inner = cparse_declarator(u, toks, p + 1)
+        p = inner.next
+        if p >= len(toks) or toks[p].text != ")" {
+            tok = toks[p - 1]
+            cparse_err(tok.file, tok.line, "expected ')' in declarator")
+        }
+        p = p + 1
+        for o in inner.ops {
+            push(direct, o)
+        }
+        name = inner.name
+        if inner.align > decl_align {
+            decl_align = inner.align
+        }
+    } else if p < len(toks) and cparse_is_ident(toks[p].text) {
+        name = toks[p].text
+        p = p + 1
+    }
+
+    while p < len(toks) {
+        t = toks[p].text
+        if t == "[" {
+            start = p + 1
+            depth = 0
+            k = start
+            while k < len(toks) {
+                q = toks[k].text
+                if q == "[" {
+                    depth = depth + 1
+                } else if q == "]" {
+                    if depth == 0 {
+                        break
+                    }
+                    depth = depth - 1
+                }
+                k = k + 1
+            }
+            if k >= len(toks) {
+                tok = toks[p]
+                cparse_err(tok.file, tok.line, "unterminated array declarator")
+            }
+            dim: [CTok] = []
+            j = start
+            while j < k {
+                push(dim, toks[j])
+                j = j + 1
+            }
+            push(direct, CDeclOp { kind: "array", dims: dim })
+            p = k + 1
+        } else if t == "(" {
+            k = p + 1
+            depth = 0
+            while k < len(toks) {
+                q = toks[k].text
+                if q == "(" {
+                    depth = depth + 1
+                } else if q == ")" {
+                    if depth == 0 {
+                        break
+                    }
+                    depth = depth - 1
+                }
+                k = k + 1
+            }
+            if k >= len(toks) {
+                tok = toks[p]
+                cparse_err(tok.file, tok.line, "unterminated function declarator")
+            }
+            params: [CTok] = []
+            j = p + 1
+            while j < k {
+                push(params, toks[j])
+                j = j + 1
+            }
+            push(direct, CDeclOp { kind: "func", dims: params })
+            p = k + 1
+        } else {
+            break
+        }
+    }
+
+    ops: [CDeclOp] = []
+    for o in direct {
+        push(ops, o)
+    }
+    for o in ptrs {
+        push(ops, o)
+    }
+    return CDecl { ops: ops, name: name, next: p, align: decl_align }
+}
+
+// ---- 整数定数式 ----
+
+cparse_ev_primary(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    if pos >= len(toks) {
+        cparse_err(g_query_file, g_query_line, "expected constant expression")
+    }
+    tok = toks[pos]
+    text = tok.text
+    if cparse_is_number(text) {
+        v = cpp_parse_number(text).v
+        return CEvalRes { v: v, next: pos + 1 }
+    }
+    if cparse_is_digit(char_at(text, 0)) {
+        cparse_err(tok.file, tok.line, "not an integer constant '" + text + "'")
+    }
+    if text == "(" {
+        r = cparse_const_eval(u, toks, pos + 1)
+        if r.next >= len(toks) or toks[r.next].text != ")" {
+            cparse_err(tok.file, tok.line, "expected ')' in constant expression")
+        }
+        return CEvalRes { v: r.v, next: r.next + 1 }
+    }
+    if text == "sizeof" or text == "__alignof__" or text == "__alignof" or text == "_Alignof" {
+        if pos + 1 >= len(toks) or toks[pos + 1].text != "(" {
+            cparse_err(tok.file, tok.line, "sizeof(expression) is not supported")
+        }
+        spec = cparse_type_name(u, toks, pos + 2)
+        if spec.next >= len(toks) or toks[spec.next].text != ")" {
+            cparse_err(tok.file, tok.line, "expected ')' after type name")
+        }
+        if text == "sizeof" and spec.ty.kind == "void" and spec.ty.stars == 0 {
+            cparse_err(tok.file, tok.line, "sizeof(void) is not valid")
+        }
+        v = 0
+        if text == "sizeof" {
+            v = cparse_type_size(u, spec.ty)
+        } else {
+            v = cparse_type_align(u, spec.ty)
+        }
+        return CEvalRes { v: v, next: spec.next + 1 }
+    }
+    if cparse_is_ident(text) {
+        if has(u.consts, text) {
+            return CEvalRes { v: u.consts[text], next: pos + 1 }
+        }
+        cparse_err(tok.file, tok.line, "undefined identifier '" + text + "'")
+    }
+    cparse_err(tok.file, tok.line, "unsupported constant expression '" + text + "'")
+    return CEvalRes { v: 0, next: pos + 1 }
+}
+
+cparse_is_cast_start(u: CUnit, toks: [CTok], pos: int) bool {
+    if pos >= len(toks) {
+        return false
+    }
+    text = toks[pos].text
+    if cparse_is_basic_word(text) {
+        return true
+    }
+    if text == "struct" or text == "union" or text == "enum" {
+        return true
+    }
+    if cparse_is_qualifier(text) {
+        return true
+    }
+    if has(u.typedefs, text) {
+        return true
+    }
+    return false
+}
+
+cparse_ev_unary(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    if pos >= len(toks) {
+        cparse_err(g_query_file, g_query_line, "expected expression")
+    }
+    tok = toks[pos]
+    text = tok.text
+    if text == "+" {
+        return cparse_ev_unary(u, toks, pos + 1)
+    }
+    if text == "-" {
+        r = cparse_ev_unary(u, toks, pos + 1)
+        return CEvalRes { v: 0 - r.v, next: r.next }
+    }
+    if text == "~" {
+        r = cparse_ev_unary(u, toks, pos + 1)
+        return CEvalRes { v: (0 - 1) - r.v, next: r.next }
+    }
+    if text == "!" {
+        r = cparse_ev_unary(u, toks, pos + 1)
+        v = 0
+        if r.v == 0 {
+            v = 1
+        }
+        return CEvalRes { v: v, next: r.next }
+    }
+    if text == "(" and cparse_is_cast_start(u, toks, pos + 1) {
+        spec = cparse_type_name(u, toks, pos + 1)
+        if spec.next >= len(toks) or toks[spec.next].text != ")" {
+            cparse_err(tok.file, tok.line, "expected ')' in cast")
+        }
+        r = cparse_ev_unary(u, toks, spec.next + 1)
+        return r
+    }
+    return cparse_ev_primary(u, toks, pos)
+}
+
+cparse_ev_mul(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_unary(u, toks, pos)
+    while r.next < len(toks) {
+        op = toks[r.next].text
+        if op != "*" and op != "/" and op != "%" {
+            break
+        }
+        x = cparse_ev_unary(u, toks, r.next + 1)
+        if op == "*" {
+            r = CEvalRes { v: r.v * x.v, next: x.next }
+        } else {
+            if x.v == 0 {
+                tok = toks[r.next]
+                cparse_err(tok.file, tok.line, "division by zero in constant expression")
+            }
+            if op == "/" {
+                r = CEvalRes { v: r.v / x.v, next: x.next }
+            } else {
+                r = CEvalRes { v: r.v % x.v, next: x.next }
+            }
+        }
+    }
+    return r
+}
+
+cparse_ev_add(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_mul(u, toks, pos)
+    while r.next < len(toks) {
+        op = toks[r.next].text
+        if op != "+" and op != "-" {
+            break
+        }
+        x = cparse_ev_mul(u, toks, r.next + 1)
+        if op == "+" {
+            r = CEvalRes { v: r.v + x.v, next: x.next }
+        } else {
+            r = CEvalRes { v: r.v - x.v, next: x.next }
+        }
+    }
+    return r
+}
+
+cparse_ev_shift(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_add(u, toks, pos)
+    while r.next < len(toks) {
+        op = toks[r.next].text
+        if op != "<<" and op != ">>" {
+            break
+        }
+        x = cparse_ev_add(u, toks, r.next + 1)
+        if op == "<<" {
+            r = CEvalRes { v: r.v << x.v, next: x.next }
+        } else {
+            r = CEvalRes { v: r.v >> x.v, next: x.next }
+        }
+    }
+    return r
+}
+
+cparse_ev_rel(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_shift(u, toks, pos)
+    while r.next < len(toks) {
+        op = toks[r.next].text
+        if op != "<" and op != "<=" and op != ">" and op != ">=" {
+            break
+        }
+        x = cparse_ev_shift(u, toks, r.next + 1)
+        v = 0
+        if op == "<" and r.v < x.v {
+            v = 1
+        } else if op == "<=" and r.v <= x.v {
+            v = 1
+        } else if op == ">" and r.v > x.v {
+            v = 1
+        } else if op == ">=" and r.v >= x.v {
+            v = 1
+        }
+        r = CEvalRes { v: v, next: x.next }
+    }
+    return r
+}
+
+cparse_ev_eq(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_rel(u, toks, pos)
+    while r.next < len(toks) {
+        op = toks[r.next].text
+        if op != "==" and op != "!=" {
+            break
+        }
+        x = cparse_ev_rel(u, toks, r.next + 1)
+        v = 0
+        if op == "==" and r.v == x.v {
+            v = 1
+        } else if op == "!=" and r.v != x.v {
+            v = 1
+        }
+        r = CEvalRes { v: v, next: x.next }
+    }
+    return r
+}
+
+cparse_ev_band(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_eq(u, toks, pos)
+    while r.next < len(toks) and toks[r.next].text == "&" {
+        x = cparse_ev_eq(u, toks, r.next + 1)
+        r = CEvalRes { v: r.v & x.v, next: x.next }
+    }
+    return r
+}
+
+cparse_ev_bxor(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_band(u, toks, pos)
+    while r.next < len(toks) and toks[r.next].text == "^" {
+        x = cparse_ev_band(u, toks, r.next + 1)
+        r = CEvalRes { v: r.v ^ x.v, next: x.next }
+    }
+    return r
+}
+
+cparse_ev_bor(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_bxor(u, toks, pos)
+    while r.next < len(toks) and toks[r.next].text == "|" {
+        x = cparse_ev_bxor(u, toks, r.next + 1)
+        r = CEvalRes { v: r.v | x.v, next: x.next }
+    }
+    return r
+}
+
+// 評価しない側の式を、構文の境界まで読み飛ばす（値は計算しない）。
+// stop_and / stop_or / stop_question はその演算子で式を区切る。
+// 三項の枝では stop_colon を使い、入れ子の ?: は内部で消費する。
+cparse_skip_expr(toks: [CTok], pos: int, stop_and: bool, stop_or: bool, stop_question: bool, stop_colon: bool) int {
+    p = pos
+    pd = 0
+    brd = 0
+    brc = 0
+    tern = 0
+    while p < len(toks) {
+        t = toks[p].text
+        at_base = pd == 0 and brd == 0 and brc == 0 and tern == 0
+        if at_base {
+            if (stop_and and t == "&&") or (stop_or and t == "||") or (stop_question and t == "?") or (stop_colon and t == ":") or t == "," or t == ")" or t == "]" or t == "}" or t == ";" {
+                return p
+            }
+        }
+        if t == "(" {
+            pd = pd + 1
+        } else if t == ")" {
+            if pd == 0 {
+                return p
+            }
+            pd = pd - 1
+        } else if t == "[" {
+            brd = brd + 1
+        } else if t == "]" {
+            if brd == 0 {
+                return p
+            }
+            brd = brd - 1
+        } else if t == "{" {
+            brc = brc + 1
+        } else if t == "}" {
+            if brc == 0 {
+                return p
+            }
+            brc = brc - 1
+        } else if at_base and t == "?" {
+            tern = tern + 1
+        } else if at_base and t == ":" {
+            if tern == 0 {
+                return p
+            }
+            tern = tern - 1
+        }
+        p = p + 1
+    }
+    return p
+}
+
+cparse_ev_land(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_bor(u, toks, pos)
+    while r.next < len(toks) and toks[r.next].text == "&&" {
+        if r.v == 0 {
+            // 左が 0 なら右は評価しない（1/0 などで止まらない）。
+            after = cparse_skip_expr(toks, r.next + 1, true, true, true, true)
+            r = CEvalRes { v: 0, next: after }
+        } else {
+            x = cparse_ev_bor(u, toks, r.next + 1)
+            v = 0
+            if x.v != 0 {
+                v = 1
+            }
+            r = CEvalRes { v: v, next: x.next }
+        }
+    }
+    return r
+}
+
+cparse_ev_lor(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_land(u, toks, pos)
+    while r.next < len(toks) and toks[r.next].text == "||" {
+        if r.v != 0 {
+            // 左が非 0 なら右は評価しない。
+            after = cparse_skip_expr(toks, r.next + 1, false, true, true, true)
+            r = CEvalRes { v: 1, next: after }
+        } else {
+            x = cparse_ev_land(u, toks, r.next + 1)
+            v = 0
+            if x.v != 0 {
+                v = 1
+            }
+            r = CEvalRes { v: v, next: x.next }
+        }
+    }
+    return r
+}
+
+cparse_const_eval(u: CUnit, toks: [CTok], pos: int) CEvalRes {
+    r = cparse_ev_lor(u, toks, pos)
+    if r.next < len(toks) and toks[r.next].text == "?" {
+        if r.v == 0 {
+            // 条件が偽: 真の枝は読むだけで評価しない。
+            after_t = cparse_skip_expr(toks, r.next + 1, false, false, false, true)
+            if after_t >= len(toks) or toks[after_t].text != ":" {
+                tok = toks[r.next]
+                cparse_err(tok.file, tok.line, "expected ':' in conditional expression")
+            }
+            f = cparse_const_eval(u, toks, after_t + 1)
+            return CEvalRes { v: f.v, next: f.next }
+        }
+        t = cparse_const_eval(u, toks, r.next + 1)
+        if t.next >= len(toks) or toks[t.next].text != ":" {
+            tok = toks[r.next]
+            cparse_err(tok.file, tok.line, "expected ':' in conditional expression")
+        }
+        // 条件が真: 偽の枝は読むだけで評価しない。
+        after_f = cparse_skip_expr(toks, t.next + 1, false, false, false, true)
+        return CEvalRes { v: t.v, next: after_f }
+    }
+    return r
+}
+
+// ---- 型指定子 ----
+
+cparse_spec(u: CUnit, toks: [CTok], pos: int) CSpecRes {
+    p = pos
+    start = pos
+    words: [str] = []
+    ty = cparse_basic("int")
+    special = false
+    have = false
+    spec_align = 0
+    while p < len(toks) {
+        tok = toks[p]
+        text = tok.text
+        if text == "__extension__" {
+            p = p + 1
+            continue
+        }
+        if cparse_is_storage(text) {
+            p = p + 1
+            continue
+        }
+        if cparse_is_qualifier(text) {
+            p = p + 1
+            continue
+        }
+        if text == "__attribute__" or text == "__attribute" {
+            a = cparse_attrs(u, toks, p)
+            p = a.next
+            if a.align > spec_align {
+                spec_align = a.align
+            }
+            continue
+        }
+        if cparse_is_unsupported(text) {
+            cparse_err(tok.file, tok.line, "unsupported type specifier '" + text + "'")
+        }
+        if text == "struct" or text == "union" {
+            r = cparse_struct_spec(u, toks, p)
+            ty = r.ty
+            p = r.next
+            special = true
+            have = true
+            continue
+        }
+        if text == "enum" {
+            r = cparse_enum_spec(u, toks, p)
+            ty = r.ty
+            p = r.next
+            special = true
+            have = true
+            continue
+        }
+        if cparse_is_basic_word(text) {
+            if special {
+                break
+            }
+            push(words, text)
+            have = true
+            p = p + 1
+            continue
+        }
+        if not special and len(words) == 0 and cparse_is_ident(text) and has(u.typedefs, text) {
+            ty = u.typedefs[text]
+            p = p + 1
+            special = true
+            have = true
+            continue
+        }
+        break
+    }
+    if not have {
+        tok = toks[start]
+        cparse_err(tok.file, tok.line, "expected type specifier")
+    }
+    if len(words) > 0 {
+        ty = cparse_basic_type(words)
+    }
+    if spec_align > 0 {
+        ty = cparse_type_with_align(ty, spec_align)
+    }
+    return CSpecRes { ty: ty, next: p }
+}
+
+// 型名（型指定子 + 任意個の *）。sizeof / cast / クエリで使う。
+cparse_type_name(u: CUnit, toks: [CTok], pos: int) CSpecRes {
+    r = cparse_spec(u, toks, pos)
+    ty = r.ty
+    p = r.next
+    while p < len(toks) and toks[p].text == "*" {
+        ty = cparse_apply_ptr(ty)
+        p = p + 1
+        while p < len(toks) {
+            t = toks[p].text
+            if cparse_is_qualifier(t) {
+                p = p + 1
+            } else if t == "__attribute__" or t == "__attribute" {
+                a = cparse_attrs(u, toks, p)
+                p = a.next
+            } else {
+                break
+            }
+        }
+    }
+    return CSpecRes { ty: ty, next: p }
+}
+
+cparse_struct_spec(u: CUnit, toks: [CTok], pos: int) CSpecRes {
+    start_tok = toks[pos]
+    kind = start_tok.text
+    p = pos + 1
+    a1 = cparse_attrs(u, toks, p)
+    p = a1.next
+    packed = a1.packed
+    align_attr = a1.align
+    tag = ""
+    if p < len(toks) and cparse_is_ident(toks[p].text) {
+        tag = toks[p].text
+        p = p + 1
+    }
+    a2 = cparse_attrs(u, toks, p)
+    p = a2.next
+    if a2.packed {
+        packed = true
+    }
+    if a2.align > align_attr {
+        align_attr = a2.align
+    }
+
+    if p < len(toks) and toks[p].text == "{" {
+        id = -1
+        if tag != "" {
+            key = kind + " " + tag
+            if has(u.tags, key) {
+                id = u.tags[key]
+                s0 = u.structs[id]
+                if s0.align != -1 {
+                    cparse_err(start_tok.file, start_tok.line, "redefinition of '" + key + "'")
+                }
+                s0.kind = kind
+                s0.tag = tag
+                s0.members = []
+                s0.packed = packed
+                s0.align_attr = align_attr
+                s0.file = start_tok.file
+                s0.line = start_tok.line
+                s0.size = -1
+                s0.align = 0
+                s0.lookup = {}
+            } else {
+                snew = CStruct {
+                    kind: kind,
+                    tag: tag,
+                    members: [],
+                    packed: packed,
+                    align_attr: align_attr,
+                    file: start_tok.file,
+                    line: start_tok.line,
+                    size: -1,
+                    align: 0,
+                    lookup: {}
+                }
+                push(u.structs, snew)
+                id = len(u.structs) - 1
+                u.tags[key] = id
+            }
+        } else {
+            snew = CStruct {
+                kind: kind,
+                tag: "",
+                members: [],
+                packed: packed,
+                align_attr: align_attr,
+                file: start_tok.file,
+                line: start_tok.line,
+                size: -1,
+                align: 0,
+                lookup: {}
+            }
+            push(u.structs, snew)
+            id = len(u.structs) - 1
+        }
+        s = u.structs[id]
+        p = cparse_struct_body(u, toks, p + 1, s)
+        a3 = cparse_attrs(u, toks, p)
+        p = a3.next
+        s = u.structs[id]
+        if a3.packed {
+            s.packed = true
+        }
+        if a3.align > s.align_attr {
+            s.align_attr = a3.align
+        }
+        ty = CType { kind: "tag", text: to_str(id), stars: 0, dims: [] }
+        return CSpecRes { ty: ty, next: p }
+    }
+
+    if tag == "" {
+        cparse_err(start_tok.file, start_tok.line, "expected tag name or '{' in " + kind + " specifier")
+    }
+    key = kind + " " + tag
+    id = -1
+    if has(u.tags, key) {
+        id = u.tags[key]
+    } else {
+        snew = CStruct {
+            kind: kind,
+            tag: tag,
+            members: [],
+            packed: false,
+            align_attr: 0,
+            file: start_tok.file,
+            line: start_tok.line,
+            size: -1,
+            align: -1,
+            lookup: {}
+        }
+        push(u.structs, snew)
+        id = len(u.structs) - 1
+        u.tags[key] = id
+    }
+    ty = CType { kind: "tag", text: to_str(id), stars: 0, dims: [] }
+    // 参照位置の属性は gcc に合わせる: タグの後の aligned(N) は宣言した
+    // メンバー・typedef の整列を引き上げ、struct とタグの間の属性
+    // （aligned / packed）は参照では無視する（F-A）。
+    if a2.align > 0 {
+        ty = cparse_type_with_align(ty, a2.align)
+    }
+    return CSpecRes { ty: ty, next: p }
+}
+
+cparse_enum_spec(u: CUnit, toks: [CTok], pos: int) CSpecRes {
+    start_tok = toks[pos]
+    p = pos + 1
+    a1 = cparse_attrs(u, toks, p)
+    p = a1.next
+    tag = ""
+    if p < len(toks) and cparse_is_ident(toks[p].text) {
+        tag = toks[p].text
+        p = p + 1
+    }
+    a2 = cparse_attrs(u, toks, p)
+    p = a2.next
+    if p < len(toks) and toks[p].text == "{" {
+        id = -1
+        if tag != "" {
+            key = "enum " + tag
+            if has(u.tags, key) {
+                id = u.tags[key]
+                s0 = u.structs[id]
+                if s0.align != -1 {
+                    cparse_err(start_tok.file, start_tok.line, "redefinition of '" + key + "'")
+                }
+                s0.kind = "enum"
+                s0.tag = tag
+                s0.members = []
+                s0.packed = false
+                s0.align_attr = 0
+                s0.file = start_tok.file
+                s0.line = start_tok.line
+                s0.size = 4
+                s0.align = 4
+                s0.lookup = {}
+            } else {
+                snew = CStruct {
+                    kind: "enum",
+                    tag: tag,
+                    members: [],
+                    packed: false,
+                    align_attr: 0,
+                    file: start_tok.file,
+                    line: start_tok.line,
+                    size: 4,
+                    align: 4,
+                    lookup: {}
+                }
+                push(u.structs, snew)
+                id = len(u.structs) - 1
+                u.tags[key] = id
+            }
+        }
+        p = p + 1
+        prev = -1
+        while p < len(toks) {
+            if toks[p].text == "}" {
+                p = p + 1
+                break
+            }
+            if toks[p].text == "," {
+                p = p + 1
+                continue
+            }
+            if not cparse_is_ident(toks[p].text) {
+                cparse_err(toks[p].file, toks[p].line, "expected enumerator name")
+            }
+            name_tok = toks[p]
+            name = name_tok.text
+            p = p + 1
+            v = prev + 1
+            if p < len(toks) and toks[p].text == "=" {
+                r = cparse_const_eval(u, toks, p + 1)
+                v = r.v
+                p = r.next
+            }
+            if v < -2147483648 or v > 4294967295 {
+                cparse_err(name_tok.file, name_tok.line, "enumerator '" + name + "' does not fit in 32 bits")
+            }
+            u.consts[name] = v
+            prev = v
+            if p < len(toks) and toks[p].text == "," {
+                p = p + 1
+            } else if p >= len(toks) or toks[p].text != "}" {
+                tok2 = start_tok
+                if p < len(toks) {
+                    tok2 = toks[p]
+                }
+                cparse_err(tok2.file, tok2.line, "expected ',' or '}' in enum specifier")
+            }
+        }
+        a3 = cparse_attrs(u, toks, p)
+        p = a3.next
+        if tag != "" {
+            ty = CType { kind: "tag", text: to_str(id), stars: 0, dims: [] }
+            return CSpecRes { ty: ty, next: p }
+        }
+        return CSpecRes { ty: cparse_basic("int"), next: p }
+    }
+
+    if tag == "" {
+        cparse_err(start_tok.file, start_tok.line, "expected tag name or '{' in enum specifier")
+    }
+    key = "enum " + tag
+    id = -1
+    if has(u.tags, key) {
+        id = u.tags[key]
+    } else {
+        snew = CStruct {
+            kind: "enum",
+            tag: tag,
+            members: [],
+            packed: false,
+            align_attr: 0,
+            file: start_tok.file,
+            line: start_tok.line,
+            size: -1,
+            align: -1,
+            lookup: {}
+        }
+        push(u.structs, snew)
+        id = len(u.structs) - 1
+        u.tags[key] = id
+    }
+    ty = CType { kind: "tag", text: to_str(id), stars: 0, dims: [] }
+    return CSpecRes { ty: ty, next: p }
+}
+
+// ---- struct/union のメンバー ----
+
+cparse_member_add(s: CStruct, m: CMember) {
+    push(s.members, m)
+}
+
+cparse_type_info(u: CUnit, ty: CType, file: str, line: int) CMemberInfo {
+    if ty.kind == "tag" and ty.stars == 0 {
+        id = cparse_tag_id(ty)
+        if id >= 0 {
+            s = u.structs[id]
+            if s.align < 0 {
+                cparse_err(file, line, "type '" + s.kind + " " + s.tag + "' is incomplete")
+            }
+        }
+    }
+    size = cparse_type_size(u, ty)
+    align = cparse_type_align(u, ty)
+    return CMemberInfo { size: size, align: align }
+}
+
+cparse_member_info(u: CUnit, m: CMember, packed: bool) CMemberInfo {
+    info = cparse_type_info(u, m.ty, m.file, m.line)
+    align = info.align
+    if packed or m.packed {
+        // packed（構造体単位・メンバー単位）は明示 aligned の無いメンバーだけ
+        // 1 に落とす。明示 aligned(N) があるメンバーは N をそのまま使う
+        // （自然整列より小さくても）。
+        if m.align_attr > 0 {
+            align = m.align_attr
+        } else {
+            align = 1
+        }
+    } else if m.align_attr > align {
+        align = m.align_attr
+    }
+    // #pragma pack(n) は明示 aligned も含めて整列を n に制限する。
+    if m.pack_attr > 0 and m.pack_attr < align {
+        align = m.pack_attr
+    }
+    if align < 1 {
+        align = 1
+    }
+    return CMemberInfo { size: info.size, align: align }
+}
+
+cparse_struct_body(u: CUnit, toks: [CTok], pos: int, s: CStruct) int {
+    p = pos
+    while p < len(toks) {
+        if toks[p].text == "}" {
+            return p + 1
+        }
+        if toks[p].text == ";" {
+            p = p + 1
+            continue
+        }
+        if toks[p].pragma {
+            cparse_pragma_tok(u, toks[p])
+            p = p + 1
+            continue
+        }
+        start_tok = toks[p]
+        if cparse_is_unsupported(start_tok.text) {
+            cparse_err(start_tok.file, start_tok.line, "unsupported type specifier '" + start_tok.text + "'")
+        }
+        spec_start = p
+        res = cparse_spec(u, toks, p)
+        p = res.next
+        spec_packed = cparse_packed_in_range(toks, cparse_packed_scan_start(toks, spec_start, res.next), res.next)
+        packn = cparse_pack_cur(u)
+        if p < len(toks) and toks[p].text == ";" {
+            if res.ty.kind == "tag" and res.ty.stars == 0 and len(res.ty.dims) == 0 {
+                id = cparse_tag_id(res.ty)
+                if id >= 0 {
+                    ss = u.structs[id]
+                    if ss.tag == "" and ss.align >= 0 {
+                        cparse_member_add(s, CMember { name: "", ty: res.ty, bits: -1, align_attr: cparse_align_prefix(res.ty.text), packed: spec_packed, pack_attr: packn, file: start_tok.file, line: start_tok.line })
+                    }
+                }
+            }
+            p = p + 1
+            continue
+        }
+        while p < len(toks) {
+            if toks[p].text == ";" {
+                p = p + 1
+                break
+            }
+            if toks[p].text == "," {
+                p = p + 1
+                continue
+            }
+            if toks[p].text == ":" {
+                wr = cparse_const_eval(u, toks, p + 1)
+                cparse_member_add(s, CMember { name: "", ty: res.ty, bits: wr.v, align_attr: cparse_align_prefix(res.ty.text), packed: spec_packed, pack_attr: packn, file: start_tok.file, line: start_tok.line })
+                p = wr.next
+                continue
+            }
+            d = cparse_declarator(u, toks, p)
+            // 宣言子が 1 トークンも消費しない並び（`int = 3;` など）で
+            // 無限ループせず、位置付きのエラーで止まる（F-B）。
+            if d.next == p {
+                cparse_err(toks[p].file, toks[p].line, "unsupported member declaration '" + toks[p].text + "'")
+            }
+            ty = cparse_apply_decl(u, res.ty, d.ops)
+            p = d.next
+            a = cparse_attrs(u, toks, p)
+            p = a.next
+            p = cparse_skip_asm(toks, p)
+            a2 = cparse_attrs(u, toks, p)
+            p = a2.next
+            if a2.align > a.align {
+                a = a2
+            }
+            explicit_align = a.align
+            if d.align > explicit_align {
+                explicit_align = d.align
+            }
+            pre_align = cparse_align_prefix(ty.text)
+            if pre_align > explicit_align {
+                explicit_align = pre_align
+            }
+            member_packed = spec_packed or a.packed or a2.packed
+            cparse_validate_member_type(u, ty, start_tok.file, start_tok.line)
+            if p < len(toks) and toks[p].text == ":" {
+                wr = cparse_const_eval(u, toks, p + 1)
+                cparse_member_add(s, CMember { name: d.name, ty: ty, bits: wr.v, align_attr: explicit_align, packed: member_packed, pack_attr: packn, file: start_tok.file, line: start_tok.line })
+                p = wr.next
+            } else {
+                cparse_member_add(s, CMember { name: d.name, ty: ty, bits: -1, align_attr: explicit_align, packed: member_packed, pack_attr: packn, file: start_tok.file, line: start_tok.line })
+            }
+        }
+    }
+    tok = toks[pos - 1]
+    cparse_err(tok.file, tok.line, "unterminated struct body")
+    return p
+}
+
+// ---- 配置計算 ----
+
+cparse_layout(u: CUnit, s: CStruct) {
+    if s.align > 0 and s.size >= 0 {
+        return
+    }
+    if s.align < 0 {
+        cparse_err(s.file, s.line, "type '" + s.kind + " " + s.tag + "' is incomplete")
+    }
+    s.align = -2
+    s.size = -1
+    s.lookup = {}
+    offs: [int] = []
+    bit = 0
+    max_align = 1
+    max_size = 0
+
+    if s.kind == "union" {
+        for m in s.members {
+            info = cparse_member_info(u, m, s.packed)
+            push(offs, 0)
+            if m.bits >= 0 {
+                if m.bits > 0 {
+                    // union の大きさは「最大のメンバー末尾」。ビットフィールドは
+                    // 基底型の大きさではなく消費するビット数（切り上げバイト）で
+                    // 寄与する（F-3）。
+                    nb = (m.bits + 7) / 8
+                    if nb > max_size {
+                        max_size = nb
+                    }
+                    if m.name != "" and info.align > max_align {
+                        max_align = info.align
+                    }
+                }
+            } else {
+                if info.size > max_size {
+                    max_size = info.size
+                }
+                if info.align > max_align {
+                    max_align = info.align
+                }
+            }
+        }
+        bit = max_size * 8
+    } else {
+        for m in s.members {
+            info = cparse_member_info(u, m, s.packed)
+            if m.bits >= 0 {
+                if m.name != "" and m.bits > 0 and info.align > max_align {
+                    max_align = info.align
+                }
+                if m.bits == 0 {
+                    // 幅 0 は基底型の整列で次へ進める（pack/packed の影響を受けない）。
+                    if bit > 0 {
+                        base_align = cparse_type_align(u, m.ty)
+                        unit = base_align * 8
+                        if unit > 0 {
+                            bit = ((bit + unit - 1) / unit) * unit
+                        }
+                    }
+                    push(offs, bit / 8)
+                } else if s.packed or m.packed or m.pack_attr == 1 {
+                    push(offs, bit / 8)
+                    bit = bit + m.bits
+                } else {
+                    unit_bits = info.size * 8
+                    if unit_bits <= 0 {
+                        cparse_err(m.file, m.line, "invalid bit-field storage unit")
+                    }
+                    pos = bit % unit_bits
+                    if pos + m.bits > unit_bits {
+                        bit = bit - pos + unit_bits
+                    }
+                    push(offs, bit / 8)
+                    bit = bit + m.bits
+                }
+            } else {
+                byte = (bit + 7) / 8
+                al = info.align
+                byte = ((byte + al - 1) / al) * al
+                push(offs, byte)
+                bit = (byte + info.size) * 8
+                if al > max_align {
+                    max_align = al
+                }
+            }
+        }
+    }
+
+    al = max_align
+    if s.align_attr > al {
+        al = s.align_attr
+    }
+    if al < 1 {
+        al = 1
+    }
+    bytes = (bit + 7) / 8
+    bytes = ((bytes + al - 1) / al) * al
+    s.align = al
+    s.size = bytes
+
+    i = 0
+    while i < len(s.members) {
+        m = s.members[i]
+        if m.name != "" {
+            s.lookup[m.name] = CField {
+                offset: offs[i],
+                ty: m.ty,
+                bitfield: m.bits >= 0
+            }
+        } else if m.bits < 0 {
+            if m.ty.kind == "tag" and m.ty.stars == 0 and len(m.ty.dims) == 0 {
+                id = cparse_tag_id(m.ty)
+                if id >= 0 {
+                    inner = u.structs[id]
+                    cparse_layout(u, inner)
+                    inner = u.structs[id]
+                    for key in keys(inner.lookup) {
+                        f = inner.lookup[key]
+                        s.lookup[key] = CField {
+                            offset: offs[i] + f.offset,
+                            ty: f.ty,
+                            bitfield: f.bitfield
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// ---- 宣言の解析 ----
+
+cparse_has_typedef(toks: [CTok], pos: int) bool {
+    p = pos
+    depth = 0
+    while p < len(toks) {
+        t = toks[p].text
+        if depth == 0 and (t == "{" or t == ";") {
+            return false
+        }
+        if depth == 0 and t == "typedef" {
+            return true
+        }
+        if t == "(" or t == "[" {
+            depth = depth + 1
+        } else if t == ")" or t == "]" {
+            depth = depth - 1
+        }
+        p = p + 1
+    }
+    return false
+}
+
+cparse_skip_braces(toks: [CTok], pos: int) int {
+    p = pos
+    depth = 0
+    while p < len(toks) {
+        t = toks[p].text
+        if t == "{" {
+            depth = depth + 1
+        } else if t == "}" {
+            depth = depth - 1
+            if depth == 0 {
+                return p + 1
+            }
+        }
+        p = p + 1
+    }
+    tok = toks[pos]
+    cparse_err(tok.file, tok.line, "unterminated function body")
+    return p
+}
+
+cparse_skip_initializer(toks: [CTok], pos: int) int {
+    p = pos
+    depth = 0
+    while p < len(toks) {
+        t = toks[p].text
+        if t == "(" or t == "[" or t == "{" {
+            depth = depth + 1
+        } else if t == ")" or t == "]" or t == "}" {
+            depth = depth - 1
+        } else if depth == 0 and (t == "," or t == ";") {
+            return p
+        }
+        p = p + 1
+    }
+    return p
+}
+
+// K&R 形式のパラメータ宣言を読み飛ばし、宣言子の後の { ... } を捨てる。
+// 深さ 0 の ; では止めない（D5）。
+cparse_skip_decl_tail(toks: [CTok], pos: int) int {
+    p = pos
+    depth = 0
+    while p < len(toks) {
+        t = toks[p].text
+        if depth == 0 and t == "{" {
+            return cparse_skip_braces(toks, p)
+        }
+        if t == "(" or t == "[" {
+            depth = depth + 1
+        } else if t == ")" or t == "]" {
+            depth = depth - 1
+        }
+        p = p + 1
+    }
+    return p
+}
+
+cparse_decl(u: CUnit, toks: [CTok], pos: int) int {
+    p = pos
+    while p < len(toks) and toks[p].pragma {
+        cparse_pragma_tok(u, toks[p])
+        p = p + 1
+    }
+    if p >= len(toks) {
+        return p
+    }
+    if toks[p].text == ";" {
+        return p + 1
+    }
+    if cparse_is_unsupported(toks[p].text) {
+        tok = toks[p]
+        cparse_err(tok.file, tok.line, "unsupported type specifier '" + tok.text + "'")
+    }
+    start_tok = toks[p]
+    is_typedef = cparse_has_typedef(toks, p)
+    res = cparse_spec(u, toks, p)
+    p = res.next
+    if p >= len(toks) {
+        return p
+    }
+    if toks[p].text == ";" {
+        return p + 1
+    }
+    while p < len(toks) {
+        if toks[p].text == ";" {
+            return p + 1
+        }
+        if toks[p].text == "{" {
+            return cparse_skip_braces(toks, p)
+        }
+        d = cparse_declarator(u, toks, p)
+        ty = cparse_apply_decl(u, res.ty, d.ops)
+        p = d.next
+        a = cparse_attrs(u, toks, p)
+        p = a.next
+        p = cparse_skip_asm(toks, p)
+        a2 = cparse_attrs(u, toks, p)
+        p = a2.next
+        if a2.align > a.align {
+            a = a2
+        }
+        cparse_validate_type(u, ty, start_tok.file, start_tok.line)
+        if is_typedef {
+            if d.name == "" {
+                cparse_err(start_tok.file, start_tok.line, "typedef requires a name")
+            }
+            typedef_align = a.align
+            if d.align > typedef_align {
+                typedef_align = d.align
+            }
+            nty = cparse_type_with_align(ty, typedef_align)
+            if has(u.typedefs, d.name) {
+                old = u.typedefs[d.name]
+                if not cparse_type_equal(u, old, nty) {
+                    cparse_err(start_tok.file, start_tok.line, "conflicting types for typedef '" + d.name + "'")
+                }
+            } else {
+                u.typedefs[d.name] = nty
+            }
+        }
+        if p < len(toks) and toks[p].text == "=" {
+            p = cparse_skip_initializer(toks, p + 1)
+        }
+        a3 = cparse_attrs(u, toks, p)
+        p = a3.next
+        if p >= len(toks) {
+            return p
+        }
+        if toks[p].text == "," {
+            p = p + 1
+            continue
+        }
+        if toks[p].text == ";" {
+            return p + 1
+        }
+        if toks[p].text == "{" {
+            return cparse_skip_braces(toks, p)
+        }
+        return cparse_skip_decl_tail(toks, p)
+    }
+    return p
+}
+
+cparse_parse(u: CUnit, toks: [CTok]) {
+    p = 0
+    while p < len(toks) {
+        p = cparse_decl(u, toks, p)
+    }
+}
+
+// ---- 定数の参照解決 ----
+
+cparse_const_lookup(u: CUnit, st: CppState, name: str) int {
+    if cpp_macro_defined(st, name) {
+        m = st.macros[name]
+        if m.kind != "object" {
+            cparse_err(g_query_file, g_query_line, "macro '" + name + "' is not an object-like constant")
+        }
+        if len(m.body) == 0 {
+            cparse_err(g_query_file, g_query_line, "macro '" + name + "' has an empty body")
+        }
+        exp = cpp_expand_toks(st, m.body, {})
+        toks: [CTok] = []
+        for t in exp {
+            if t.text != "" and t.text != "@@KAZE_EMPTY@@" {
+                push(toks, CTok { text: t.text, file: g_query_file, line: g_query_line, pragma: false })
+            }
+        }
+        if len(toks) == 0 {
+            cparse_err(g_query_file, g_query_line, "macro '" + name + "' has an empty expansion")
+        }
+        r = cparse_const_eval(u, toks, 0)
+        if r.next != len(toks) {
+            cparse_err(g_query_file, g_query_line, "macro '" + name + "' is not an integer constant")
+        }
+        return r.v
+    }
+    if has(u.consts, name) {
+        return u.consts[name]
+    }
+    cparse_err(g_query_file, g_query_line, "constant '" + name + "' not found")
+    return 0
+}
+
+// ---- クエリ ----
+
+cparse_query_tokens(line: str, file: str, lineno: int) [CTok] {
+    result: [CTok] = []
+    lines = cpp_tokenize(line)
+    for ln in lines {
+        for t in ln.toks {
+            if t.text != "" {
+                push(result, CTok { text: t.text, file: file, line: lineno, pragma: false })
+            }
+        }
+    }
+    return result
+}
+
+cparse_offsetof(u: CUnit, ty: CType, path: [str], file: str, line: int) int {
+    if ty.kind != "tag" or ty.stars > 0 or len(ty.dims) > 0 {
+        cparse_err(file, line, "offsetof requires a struct or union type")
+    }
+    id = cparse_tag_id(ty)
+    if id < 0 {
+        cparse_err(file, line, "offsetof requires a struct or union type")
+    }
+    cur = u.structs[id]
+    if cur.align < 0 {
+        cparse_err(file, line, "struct '" + cur.tag + "' not found")
+    }
+    cparse_layout(u, cur)
+    cur = u.structs[id]
+    off = 0
+    k = 0
+    while k < len(path) {
+        name = path[k]
+        if not has(cur.lookup, name) {
+            cparse_err(file, line, "member '" + name + "' not found")
+        }
+        f = cur.lookup[name]
+        if f.bitfield {
+            cparse_err(file, line, "offsetof of bit-field '" + name + "' is not valid")
+        }
+        off = off + f.offset
+        if k + 1 < len(path) {
+            if f.ty.kind != "tag" or f.ty.stars > 0 or len(f.ty.dims) > 0 {
+                cparse_err(file, line, "'" + name + "' is not a struct or union member")
+            }
+            id2 = cparse_tag_id(f.ty)
+            if id2 < 0 {
+                cparse_err(file, line, "'" + name + "' is not a struct or union member")
+            }
+            cur = u.structs[id2]
+            if cur.align < 0 {
+                cparse_err(file, line, "struct '" + cur.tag + "' not found")
+            }
+            cparse_layout(u, cur)
+            cur = u.structs[id2]
+        }
+        k = k + 1
+    }
+    return off
+}
+
+// パスの末尾のメンバーの型のバイト数。cparse_offsetof と同じ歩き方で
+// 最後のフィールドまで辿り、その型の cparse_type_size（配列は全体）を返す。
+cparse_member_size(u: CUnit, ty: CType, path: [str], file: str, line: int) int {
+    if ty.kind != "tag" or ty.stars > 0 or len(ty.dims) > 0 {
+        cparse_err(file, line, "offsetof requires a struct or union type")
+    }
+    id = cparse_tag_id(ty)
+    if id < 0 {
+        cparse_err(file, line, "offsetof requires a struct or union type")
+    }
+    cur = u.structs[id]
+    if cur.align < 0 {
+        cparse_err(file, line, "struct '" + cur.tag + "' not found")
+    }
+    cparse_layout(u, cur)
+    cur = u.structs[id]
+    k = 0
+    while k < len(path) {
+        name = path[k]
+        if not has(cur.lookup, name) {
+            cparse_err(file, line, "member '" + name + "' not found")
+        }
+        f = cur.lookup[name]
+        if f.bitfield {
+            cparse_err(file, line, "offsetof of bit-field '" + name + "' is not valid")
+        }
+        if k + 1 < len(path) {
+            if f.ty.kind != "tag" or f.ty.stars > 0 or len(f.ty.dims) > 0 {
+                cparse_err(file, line, "'" + name + "' is not a struct or union member")
+            }
+            id2 = cparse_tag_id(f.ty)
+            if id2 < 0 {
+                cparse_err(file, line, "'" + name + "' is not a struct or union member")
+            }
+            cur = u.structs[id2]
+            if cur.align < 0 {
+                cparse_err(file, line, "struct '" + cur.tag + "' not found")
+            }
+            cparse_layout(u, cur)
+            cur = u.structs[id2]
+        } else {
+            return cparse_type_size(u, f.ty)
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+cparse_eval_query(u: CUnit, st: CppState, toks: [CTok]) int {
+    first = toks[0]
+    text = first.text
+    file = first.file
+    line = first.line
+    if text == "sizeof" or text == "__alignof__" {
+        if len(toks) < 3 or toks[1].text != "(" {
+            cparse_err(file, line, "invalid query")
+        }
+        spec = cparse_type_name(u, toks, 2)
+        if spec.next >= len(toks) or toks[spec.next].text != ")" {
+            cparse_err(file, line, "invalid query")
+        }
+        if spec.next + 1 != len(toks) {
+            cparse_err(file, line, "invalid query")
+        }
+        if text == "sizeof" and spec.ty.kind == "void" and spec.ty.stars == 0 {
+            cparse_err(file, line, "sizeof(void) is not valid")
+        }
+        if text == "sizeof" {
+            return cparse_type_size(u, spec.ty)
+        }
+        return cparse_type_align(u, spec.ty)
+    }
+    if text == "offsetof" {
+        if len(toks) < 4 or toks[1].text != "(" {
+            cparse_err(file, line, "invalid query")
+        }
+        spec = cparse_type_name(u, toks, 2)
+        p = spec.next
+        if p >= len(toks) or toks[p].text != "," {
+            cparse_err(file, line, "invalid offsetof query")
+        }
+        p = p + 1
+        if p >= len(toks) or not cparse_is_ident(toks[p].text) {
+            cparse_err(file, line, "invalid offsetof path")
+        }
+        path: [str] = []
+        push(path, toks[p].text)
+        p = p + 1
+        while p < len(toks) and toks[p].text == "." {
+            p = p + 1
+            if p >= len(toks) or not cparse_is_ident(toks[p].text) {
+                cparse_err(file, line, "invalid offsetof path")
+            }
+            push(path, toks[p].text)
+            p = p + 1
+        }
+        if p < len(toks) and toks[p].text == "[" {
+            cparse_err(toks[p].file, toks[p].line, "array subscript is not supported in offsetof")
+        }
+        if p >= len(toks) or toks[p].text != ")" {
+            cparse_err(file, line, "invalid offsetof query")
+        }
+        if p + 1 != len(toks) {
+            cparse_err(file, line, "invalid offsetof query")
+        }
+        return cparse_offsetof(u, spec.ty, path, file, line)
+    }
+    if len(toks) == 1 and cparse_is_ident(text) {
+        return cparse_const_lookup(u, st, text)
+    }
+    cparse_err(file, line, "invalid query")
+    return 0
+}
+
+cparse_queries(u: CUnit, st: CppState, lines: [str], queries_file: str) [str] {
+    out: [str] = []
+    i = 0
+    while i < len(lines) {
+        text = trim(lines[i])
+        g_query_file = queries_file
+        g_query_line = i + 1
+        if text != "" and not starts_with(text, "//") {
+            toks = cparse_query_tokens(text, queries_file, i + 1)
+            if len(toks) > 0 {
+                v = cparse_eval_query(u, st, toks)
+                push(out, to_str(v))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---- エントリ ----
+
+cparse_main(input: str, dirs: [str], defines: [str], queries_path: str) {
+    if not file_exists(queries_path) {
+        eprint("kaze1: cannot read queries file '" + queries_path + "'")
+        exit(1)
+    }
+    lines = read_lines(queries_path)
+    st = cpp_new_state(dirs, defines)
+    st.base_file = input
+    st.collect = true
+    st.include_level = -1
+    st.ptoks = []
+    cpp_process_file(st, input, input, 0)
+
+    u = CUnit { structs: [], tags: {}, typedefs: {}, consts: {} }
+    cparse_parse(u, st.ptoks)
+    values = cparse_queries(u, st, lines, queries_path)
+    print(cpp_join_lines(values, "\n"))
+}

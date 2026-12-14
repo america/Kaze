@@ -1,0 +1,4318 @@
+// M16a: selfhost/ の C プリプロセッサ。
+// 入力: C のファイル、-I の検索パス、-D の定義。出力: 前処理後の C。
+// gcc -std=gnu11 -E -P と同じトークン列になることを目標にする。
+
+use "cpp_predef.kz"
+
+pack CppTok {
+    text: str
+    line: int
+    space: bool
+    // マクロ展開の塗り付け（hide set）。"," 区切りの名前。
+    hide: str
+}
+
+// --layout のパーサへ渡す、展開済みトークン 1 個。
+// file は #line の効いた表示名、line は cur_delta 反映済みの行番号。
+// pragma が真なら text は "#pragma " の続き（指令行と _Pragma）。
+pack CTok {
+    text: str
+    file: str
+    line: int
+    pragma: bool
+}
+
+pack CppLine {
+    toks: [CppTok]
+    line: int
+}
+
+pack CppMacro {
+    name: str
+    kind: str
+    params: [str]
+    variadic: bool
+    body: [CppTok]
+    va_name: str
+}
+
+pack CppCond {
+    parent: bool
+    active: bool
+    taken: bool
+    else_seen: bool
+}
+
+pack CppState {
+    macros: map[str, CppMacro]
+    dirs: [str]
+    out: [str]
+    once: map[str, bool]
+    // `#include` で一度読んだファイル（`#import` の抑制に使う）。
+    included: map[str, bool]
+    undef: map[str, bool]
+    cur_file: str
+    phys_file: str
+    cur_line: int
+    has_attribute: map[str, bool]
+    has_builtin: map[str, bool]
+    has_c_attribute: map[str, bool]
+    has_feature: map[str, bool]
+    has_extension: map[str, bool]
+    has_cpp_attribute: map[str, bool]
+    poison: map[str, bool]
+    asserts: map[str, bool]
+    cur_next: int
+    macro_stacks: map[str, [CppMacro]]
+    counter: int
+    include_level: int
+    base_file: str
+    cur_delta: int
+    if_mode: bool
+    // __VA_OPT__ の有無を調べる展開。_Pragma を働かせず、__COUNTER__ も進めない。
+    quiet: bool
+    // collect モード: st.out の代わりに展開済みトークンを ptoks に積む（--layout）。
+    collect: bool
+    ptoks: [CTok]
+}
+
+pack CppScan {
+    lines: [str]
+    li: int
+    ci: int
+    line: int
+    in_block: bool
+    toks: [CppTok]
+    out: [CppLine]
+    space: bool
+}
+
+pack CppVal {
+    v: int
+    w: int
+    u: bool
+}
+
+pack CppCharVal {
+    v: int
+    next: int
+}
+
+pack CppExpr {
+    toks: [str]
+    pos: int
+    eval: bool
+}
+
+pack CppArgList {
+    arglist: [[CppTok]]
+    close: int
+}
+
+pack CppInc {
+    target: str
+    quoted: bool
+}
+
+pack CppSubst {
+    raw_fixed: [[CppTok]]
+    exp_fixed: [[CppTok]]
+    raw_var: [CppTok]
+    exp_var: [CppTok]
+    // 可変引数が「存在する（空でも書かれた）」かどうか。`, ## __VA_ARGS__` で使う。
+    va_present: bool
+    // 可変引数を展開した結果が空でないか（__VA_OPT__ の有無）。
+    va_active: bool
+}
+
+pack CppMerge {
+    toks: [CppTok]
+    merged: bool
+    next: int
+}
+
+pack CppEmbed {
+    target: str
+    limit: int
+    has_limit: bool
+    prefix: [CppTok]
+    suffix: [CppTok]
+    if_empty: [CppTok]
+    has_prefix: bool
+    has_suffix: bool
+    has_if_empty: bool
+    quoted: bool
+    bad: str
+}
+
+pack CppEmbedLimit {
+    value: int
+    ok: bool
+}
+
+// ---- 文字種 ----
+
+cpp_char_set_digit(ch: str) bool {
+    return contains("0123456789", ch)
+}
+
+cpp_char_set_hex(ch: str) bool {
+    return contains("0123456789abcdefABCDEF", ch)
+}
+
+cpp_is_ident_start(ch: str) bool {
+    return contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$", ch)
+}
+
+cpp_is_ident_cont(ch: str) bool {
+    if cpp_is_ident_start(ch) {
+        return true
+    }
+    return cpp_char_set_digit(ch)
+}
+
+cpp_is_ident_text(text: str) bool {
+    if len(text) == 0 {
+        return false
+    }
+    if not cpp_is_ident_start(char_at(text, 0)) {
+        return false
+    }
+    i = 1
+    while i < len(text) {
+        if not cpp_is_ident_cont(char_at(text, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+cpp_digit_value(ch: str) int {
+    if contains("0123456789", ch) {
+        return cpp_ord_digit(ch, "0123456789", 0)
+    }
+    if contains("abcdef", ch) {
+        return cpp_ord_digit(ch, "abcdef", 10)
+    }
+    if contains("ABCDEF", ch) {
+        return cpp_ord_digit(ch, "ABCDEF", 10)
+    }
+    return -1
+}
+
+// ---- マクロ展開の塗り付け（hide set） ----
+
+cpp_hide_has(hide: str, name: str) bool {
+    if hide == "" {
+        return false
+    }
+    return contains(hide, "," + name + ",")
+}
+
+cpp_hide_add(hide: str, name: str) str {
+    if cpp_hide_has(hide, name) {
+        return hide
+    }
+    if hide == "" {
+        return "," + name + ","
+    }
+    return hide + name + ","
+}
+
+cpp_hide_merge(a: str, b: str) str {
+    if b == "" {
+        return a
+    }
+    result = a
+    parts = split(b, ",")
+    for part in parts {
+        if part != "" {
+            result = cpp_hide_add(result, part)
+        }
+    }
+    return result
+}
+
+cpp_tok_hide(t: CppTok, name: str) CppTok {
+    return CppTok { text: t.text, line: t.line, space: t.space, hide: cpp_hide_add(t.hide, name) }
+}
+
+cpp_tok_body(t: CppTok, line: int, hide: str) CppTok {
+    return CppTok { text: t.text, line: line, space: t.space, hide: hide }
+}
+
+
+cpp_ord_digit(ch: str, set: str, base: int) int {
+    i = 0
+    while i < len(set) {
+        if char_at(set, i) == ch {
+            return base + i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// ---- 行の連結・コメント除去(宣言された補助関数) ----
+
+cpp_splice(src: str) str {
+    lines = split(src, "\n")
+    out: [str] = []
+    cur = ""
+    i = 0
+    while i < len(lines) {
+        line = lines[i]
+        if i + 1 < len(lines) and len(line) > 0 and char_at(line, len(line) - 1) == "\\" {
+            cur = cur + substr(line, 0, len(line) - 1)
+            i = i + 1
+        } else {
+            cur = cur + line
+            push(out, cur)
+            cur = ""
+            i = i + 1
+        }
+    }
+    return cpp_join_lines(out, "\n")
+}
+
+cpp_strip_comments(src: str) str {
+    out = ""
+    i = 0
+    n = len(src)
+    while i < n {
+        ch = char_at(src, i)
+        if ch == "/" and i + 1 < n and char_at(src, i + 1) == "/" {
+            i = i + 2
+            while i < n and char_at(src, i) != "\n" {
+                i = i + 1
+            }
+            out = out + " "
+        } else if ch == "/" and i + 1 < n and char_at(src, i + 1) == "*" {
+            i = i + 2
+            while i < n {
+                if char_at(src, i) == "*" and i + 1 < n and char_at(src, i + 1) == "/" {
+                    i = i + 2
+                    break
+                }
+                if char_at(src, i) == "\n" {
+                    out = out + "\n"
+                }
+                i = i + 1
+            }
+            out = out + " "
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// ---- トークナイザ ----
+
+cpp_cur_line_len(s: CppScan) int {
+    if s.li >= len(s.lines) {
+        return 0
+    }
+    return len(s.lines[s.li])
+}
+
+cpp_cur_char(s: CppScan) str {
+    if s.li >= len(s.lines) {
+        return ""
+    }
+    if s.ci >= len(s.lines[s.li]) {
+        return ""
+    }
+    return char_at(s.lines[s.li], s.ci)
+}
+
+cpp_splice_at(s: CppScan) bool {
+    if s.li >= len(s.lines) {
+        return false
+    }
+    if s.li + 1 >= len(s.lines) {
+        return false
+    }
+    line = s.lines[s.li]
+    if s.ci >= len(line) {
+        return false
+    }
+    if char_at(line, s.ci) != "\\" {
+        return false
+    }
+    if s.ci + 1 == len(line) {
+        return true
+    }
+    if s.ci + 2 == len(line) and char_at(line, s.ci + 1) == "\r" {
+        return true
+    }
+    return false
+}
+
+cpp_do_splice(s: CppScan) {
+    line = s.lines[s.li]
+    if s.ci + 1 < len(line) and char_at(line, s.ci + 1) == "\r" {
+        s.ci = s.ci + 2
+    } else {
+        s.ci = s.ci + 1
+    }
+    s.li = s.li + 1
+    s.ci = 0
+    s.line = s.li + 1
+}
+
+cpp_advance_physical(s: CppScan) {
+    s.li = s.li + 1
+    s.ci = 0
+    s.line = s.li + 1
+}
+
+cpp_flush_line(s: CppScan) {
+    if len(s.toks) == 0 {
+        return
+    }
+    push(s.out, CppLine { toks: s.toks, line: s.toks[0].line })
+    s.toks = []
+}
+
+cpp_scan_literal(s: CppScan) str {
+    quote = cpp_cur_char(s)
+    text = quote
+    s.ci = s.ci + 1
+    while true {
+        if cpp_splice_at(s) {
+            cpp_do_splice(s)
+            continue
+        }
+        if s.ci >= cpp_cur_line_len(s) {
+            // 閉じない文字・文字列リテラルは、gcc と同じく行末までをそのまま出力する。
+            return text
+        }
+        ch = cpp_cur_char(s)
+        if ch == "\\" {
+            if s.ci + 1 >= cpp_cur_line_len(s) {
+                text = text + "\\"
+                s.ci = s.ci + 1
+                return text
+            }
+            text = text + "\\" + char_at(s.lines[s.li], s.ci + 1)
+            s.ci = s.ci + 2
+        } else if ch == quote {
+            text = text + ch
+            s.ci = s.ci + 1
+            return text
+        } else {
+            text = text + ch
+            s.ci = s.ci + 1
+        }
+    }
+    return text
+}
+
+// R"delim( ... )delim" の生文字列。複数行にまたがってよい。
+cpp_raw_error(message: str) {
+    eprint("kaze-cpp: " + message)
+    exit(1)
+}
+
+cpp_scan_raw_literal(s: CppScan) str {
+    text = "\""
+    s.ci = s.ci + 1
+    delim = ""
+    saw_open = false
+    while s.ci < cpp_cur_line_len(s) {
+        ch = cpp_cur_char(s)
+        if ch == "(" {
+            s.ci = s.ci + 1
+            saw_open = true
+            break
+        }
+        if ch == " " or ch == "\t" or ch == "\r" or ch == "\"" or ch == ")" or ch == "\\" {
+            cpp_raw_error("invalid character in raw string delimiter")
+        }
+        if cpp_ord(ch) < 32 or cpp_ord(ch) == 127 {
+            cpp_raw_error("invalid control character in raw string delimiter")
+        }
+        if len(delim) >= 16 {
+            cpp_raw_error("raw string delimiter is too long")
+        }
+        delim = delim + ch
+        s.ci = s.ci + 1
+    }
+    if not saw_open {
+        cpp_raw_error("missing '(' in raw string")
+    }
+    text = text + delim + "("
+    close = ")" + delim + "\""
+    while true {
+        if s.ci >= cpp_cur_line_len(s) {
+            if s.li + 1 >= len(s.lines) {
+                cpp_raw_error("unterminated raw string")
+            }
+            text = text + "\n"
+            cpp_advance_physical(s)
+            continue
+        }
+        if cpp_match_at(s, close) {
+            text = text + close
+            s.ci = s.ci + len(close)
+            return text
+        }
+        ch = cpp_cur_char(s)
+        // CRLF の `\r` は生文字列の内容に含めない（gcc と同じ）。
+        if ch == "\r" and s.ci + 1 >= cpp_cur_line_len(s) {
+            s.ci = s.ci + 1
+            continue
+        }
+        text = text + ch
+        s.ci = s.ci + 1
+    }
+    return text
+}
+
+
+cpp_text_last_is_exp(text: str) bool {
+    if len(text) == 0 {
+        return false
+    }
+    ch = char_at(text, len(text) - 1)
+    return ch == "e" or ch == "E" or ch == "p" or ch == "P"
+}
+
+cpp_scan_number(s: CppScan) str {
+    text = ""
+    while true {
+        if cpp_splice_at(s) {
+            cpp_do_splice(s)
+            continue
+        }
+        if s.ci >= cpp_cur_line_len(s) {
+            break
+        }
+        ch = cpp_cur_char(s)
+        if cpp_is_ident_cont(ch) or ch == "." {
+            text = text + ch
+            s.ci = s.ci + 1
+            continue
+        }
+        if (ch == "+" or ch == "-") and cpp_text_last_is_exp(text) {
+            if s.ci + 1 < cpp_cur_line_len(s) and cpp_char_set_digit(char_at(s.lines[s.li], s.ci + 1)) {
+                text = text + ch
+                s.ci = s.ci + 1
+                continue
+            }
+        }
+        break
+    }
+    return text
+}
+
+cpp_match_at(s: CppScan, text: str) bool {
+    if s.ci + len(text) > cpp_cur_line_len(s) {
+        return false
+    }
+    i = 0
+    while i < len(text) {
+        if char_at(s.lines[s.li], s.ci + i) != char_at(text, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+cpp_is_hash(text: str) bool {
+    return text == "#" or text == "%:"
+}
+
+cpp_is_hashhash(text: str) bool {
+    return text == "##" or text == "%:%:"
+}
+
+cpp_scan_punct(s: CppScan) str {
+    // 代替表記 `%:`（#）と `%:%:`（##）。長い方を先に調べる。
+    // 本文では元の綴りを保つ（指令名・演算子の判定は cpp_is_hash で行う）。
+    if cpp_match_at(s, "%:%:") {
+        s.ci = s.ci + 4
+        return "%:%:"
+    }
+    if cpp_match_at(s, "%:") {
+        s.ci = s.ci + 2
+        return "%:"
+    }
+    if cpp_match_at(s, "<<=") {
+        s.ci = s.ci + 3
+        return "<<="
+    }
+    if cpp_match_at(s, ">>=") {
+        s.ci = s.ci + 3
+        return ">>="
+    }
+    if cpp_match_at(s, "...") {
+        s.ci = s.ci + 3
+        return "..."
+    }
+    if cpp_match_at(s, "->") {
+        s.ci = s.ci + 2
+        return "->"
+    }
+    if cpp_match_at(s, "++") {
+        s.ci = s.ci + 2
+        return "++"
+    }
+    if cpp_match_at(s, "--") {
+        s.ci = s.ci + 2
+        return "--"
+    }
+    if cpp_match_at(s, "<<") {
+        s.ci = s.ci + 2
+        return "<<"
+    }
+    if cpp_match_at(s, ">>") {
+        s.ci = s.ci + 2
+        return ">>"
+    }
+    if cpp_match_at(s, "<=") {
+        s.ci = s.ci + 2
+        return "<="
+    }
+    if cpp_match_at(s, ">=") {
+        s.ci = s.ci + 2
+        return ">="
+    }
+    if cpp_match_at(s, "==") {
+        s.ci = s.ci + 2
+        return "=="
+    }
+    if cpp_match_at(s, "!=") {
+        s.ci = s.ci + 2
+        return "!="
+    }
+    if cpp_match_at(s, "&&") {
+        s.ci = s.ci + 2
+        return "&&"
+    }
+    if cpp_match_at(s, "||") {
+        s.ci = s.ci + 2
+        return "||"
+    }
+    if cpp_match_at(s, "+=") {
+        s.ci = s.ci + 2
+        return "+="
+    }
+    if cpp_match_at(s, "-=") {
+        s.ci = s.ci + 2
+        return "-="
+    }
+    if cpp_match_at(s, "*=") {
+        s.ci = s.ci + 2
+        return "*="
+    }
+    if cpp_match_at(s, "/=") {
+        s.ci = s.ci + 2
+        return "/="
+    }
+    if cpp_match_at(s, "%=") {
+        s.ci = s.ci + 2
+        return "%="
+    }
+    if cpp_match_at(s, "&=") {
+        s.ci = s.ci + 2
+        return "&="
+    }
+    if cpp_match_at(s, "|=") {
+        s.ci = s.ci + 2
+        return "|="
+    }
+    if cpp_match_at(s, "^=") {
+        s.ci = s.ci + 2
+        return "^="
+    }
+    if cpp_match_at(s, "##") {
+        s.ci = s.ci + 2
+        return "##"
+    }
+    ch = cpp_cur_char(s)
+    s.ci = s.ci + 1
+    return ch
+}
+
+cpp_scan_token(s: CppScan) str {
+    ch = cpp_cur_char(s)
+    if cpp_is_ident_start(ch) {
+        text = ""
+        while true {
+            if cpp_splice_at(s) {
+                cpp_do_splice(s)
+                continue
+            }
+            if s.ci >= cpp_cur_line_len(s) {
+                break
+            }
+            c = cpp_cur_char(s)
+            if not cpp_is_ident_cont(c) {
+                break
+            }
+            text = text + c
+            s.ci = s.ci + 1
+        }
+        if (text == "L" or text == "u" or text == "U" or text == "u8") and s.ci < cpp_cur_line_len(s) {
+            c = cpp_cur_char(s)
+            if c == "\"" or c == "'" {
+                return text + cpp_scan_literal(s)
+            }
+        }
+        if s.ci < cpp_cur_line_len(s) and cpp_cur_char(s) == "\"" {
+            if text == "R" or text == "u8R" or text == "uR" or text == "UR" or text == "LR" {
+                return text + cpp_scan_raw_literal(s)
+            }
+        }
+        return text
+    }
+    if cpp_char_set_digit(ch) {
+        return cpp_scan_number(s)
+    }
+    if ch == "." and s.ci + 1 < cpp_cur_line_len(s) and cpp_char_set_digit(char_at(s.lines[s.li], s.ci + 1)) {
+        return cpp_scan_number(s)
+    }
+    if ch == "\"" or ch == "'" {
+        return cpp_scan_literal(s)
+    }
+    return cpp_scan_punct(s)
+}
+
+cpp_tokenize(src: str) [CppLine] {
+    s = CppScan {
+        lines: split(src, "\n"),
+        li: 0,
+        ci: 0,
+        line: 1,
+        in_block: false,
+        toks: [],
+        out: [],
+        space: true
+    }
+    while s.li < len(s.lines) {
+        if s.ci >= cpp_cur_line_len(s) {
+            if s.in_block {
+                cpp_advance_physical(s)
+                s.space = true
+                continue
+            }
+            cpp_flush_line(s)
+            cpp_advance_physical(s)
+            s.space = true
+            continue
+        }
+        if cpp_splice_at(s) {
+            cpp_do_splice(s)
+            continue
+        }
+        ch = cpp_cur_char(s)
+        if ch == " " or ch == "\t" or ch == "\r" {
+            s.ci = s.ci + 1
+            s.space = true
+            continue
+        }
+        if ch == "/" and s.ci + 1 < cpp_cur_line_len(s) and char_at(s.lines[s.li], s.ci + 1) == "/" {
+            s.ci = s.ci + 2
+            while s.ci < cpp_cur_line_len(s) or cpp_splice_at(s) {
+                if cpp_splice_at(s) {
+                    cpp_do_splice(s)
+                    continue
+                }
+                s.ci = s.ci + 1
+            }
+            s.space = true
+            continue
+        }
+        if ch == "/" and s.ci + 1 < cpp_cur_line_len(s) and char_at(s.lines[s.li], s.ci + 1) == "*" {
+            s.ci = s.ci + 2
+            s.in_block = true
+            s.space = true
+            while s.in_block {
+                if s.li >= len(s.lines) {
+                    break
+                }
+                if s.ci >= cpp_cur_line_len(s) {
+                    cpp_advance_physical(s)
+                    continue
+                }
+                if cpp_splice_at(s) {
+                    cpp_do_splice(s)
+                    continue
+                }
+                line = s.lines[s.li]
+                if char_at(line, s.ci) == "*" and s.ci + 1 < len(line) and char_at(line, s.ci + 1) == "/" {
+                    s.ci = s.ci + 2
+                    s.in_block = false
+                } else {
+                    s.ci = s.ci + 1
+                }
+            }
+            continue
+        }
+        tok_line = s.line
+        tok_space = s.space
+        s.space = false
+        tok_text = cpp_scan_token(s)
+        push(s.toks, CppTok { text: tok_text, line: tok_line, space: tok_space, hide: "" })
+    }
+    cpp_flush_line(s)
+    return s.out
+}
+
+// ---- マクロ定義 ----
+
+cpp_macro_defined(st: CppState, name: str) bool {
+    if not has(st.macros, name) {
+        return false
+    }
+    if has(st.undef, name) and st.undef[name] {
+        return false
+    }
+    return true
+}
+
+cpp_param_index(m: CppMacro, name: str) int {
+    i = 0
+    while i < len(m.params) {
+        if m.params[i] == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+cpp_parse_define_toks(st: CppState, toks: [CppTok], start: int) {
+    if start >= len(toks) {
+        return
+    }
+    name = toks[start].text
+    i = start + 1
+    kind = "object"
+    params: [str] = []
+    variadic = false
+    va_name = ""
+    if i < len(toks) and toks[i].text == "(" and not toks[i].space {
+        kind = "function"
+        i = i + 1
+        if i < len(toks) and toks[i].text == ")" {
+            i = i + 1
+        } else {
+            while i < len(toks) {
+                if toks[i].text == ")" {
+                    i = i + 1
+                    break
+                }
+                if toks[i].text == "," {
+                    i = i + 1
+                    continue
+                }
+                if toks[i].text == "..." {
+                    variadic = true
+                    va_name = "__VA_ARGS__"
+                    i = i + 1
+                    continue
+                }
+                if i + 1 < len(toks) and toks[i + 1].text == "..." {
+                    variadic = true
+                    va_name = toks[i].text
+                    i = i + 2
+                    continue
+                }
+                push(params, toks[i].text)
+                i = i + 1
+            }
+        }
+    }
+    body: [CppTok] = []
+    while i < len(toks) {
+        push(body, toks[i])
+        i = i + 1
+    }
+    st.macros[name] = CppMacro {
+        name: name,
+        kind: kind,
+        params: params,
+        variadic: variadic,
+        body: body,
+        va_name: va_name
+    }
+    st.undef[name] = false
+}
+
+cpp_define_text(st: CppState, text: str) {
+    lines = cpp_tokenize(text)
+    if len(lines) == 0 {
+        return
+    }
+    toks = lines[0].toks
+    if len(toks) < 3 or not cpp_is_hash(toks[0].text) or toks[1].text != "define" {
+        return
+    }
+    cpp_parse_define_toks(st, toks, 2)
+}
+
+cpp_add_define(st: CppState, def: str) {
+    eq = -1
+    i = 0
+    while i < len(def) {
+        if char_at(def, i) == "=" {
+            eq = i
+            break
+        }
+        i = i + 1
+    }
+    name = def
+    value = "1"
+    if eq >= 0 {
+        name = substr(def, 0, eq)
+        value = substr(def, eq + 1, len(def) - eq - 1)
+    }
+    body: [CppTok] = []
+    if value != "" {
+        lines = cpp_tokenize(value)
+        if len(lines) > 0 {
+            body = lines[0].toks
+        }
+    }
+    st.macros[name] = CppMacro {
+        name: name,
+        kind: "object",
+        params: [],
+        variadic: false,
+        body: body,
+        va_name: ""
+    }
+    st.undef[name] = false
+}
+
+// ---- 無効化集合 ----
+
+cpp_disabled_add(disabled: map[str, bool], name: str) map[str, bool] {
+    result: map[str, bool] = {}
+    for key in keys(disabled) {
+        result[key] = disabled[key]
+    }
+    result[name] = true
+    return result
+}
+
+// ---- 文字列化・貼り合わせ ----
+
+cpp_join_lines(lines: [str], sep: str) str {
+    if len(lines) == 0 {
+        return ""
+    }
+    if len(lines) == 1 {
+        return lines[0]
+    }
+    parts: [str] = []
+    i = 0
+    while i < len(lines) {
+        push(parts, lines[i])
+        if i + 1 < len(lines) {
+            push(parts, sep)
+        }
+        i = i + 1
+    }
+    current = parts
+    while len(current) > 1 {
+        next: [str] = []
+        i = 0
+        while i + 1 < len(current) {
+            push(next, current[i] + current[i + 1])
+            i = i + 2
+        }
+        if i < len(current) {
+            push(next, current[i])
+        }
+        current = next
+    }
+    return current[0]
+}
+
+cpp_stringify_packs(toks: [CppTok]) str {
+    // gcc は文字列化のとき、トークン間の空白を 1 個に縮める（先頭・末尾は付けない）。
+    // CppTok.space はそのトークンの直前の空白の有無を表す。
+    raw = ""
+    first = true
+    for t in toks {
+        if not first and t.space {
+            raw = raw + " "
+        }
+        raw = raw + t.text
+        first = false
+    }
+    escaped = replace(raw, "\\", "\\\\")
+    escaped = replace(escaped, "\"", "\\\"")
+    return "\"" + escaped + "\""
+}
+
+cpp_stringify(toks: [str]) str {
+    raw = cpp_join_lines(toks, " ")
+    escaped = replace(raw, "\\", "\\\\")
+    escaped = replace(escaped, "\"", "\\\"")
+    return "\"" + escaped + "\""
+}
+
+cpp_paste(left: str, right: str) str {
+    if left == "" {
+        return right
+    }
+    if right == "" {
+        return left
+    }
+    return left + right
+}
+
+// ---- マクロ引数の収集 ----
+
+cpp_collect_args(toks: [CppTok], open: int) CppArgList {
+    arglist: [[CppTok]] = []
+    cur: [CppTok] = []
+    depth = 0
+    saw = false
+    i = open + 1
+    while i < len(toks) {
+        t = toks[i]
+        if t.text == "(" {
+            depth = depth + 1
+            push(cur, t)
+            saw = true
+        } else if t.text == ")" {
+            if depth == 0 {
+                if saw {
+                    push(arglist, cur)
+                }
+                return CppArgList { arglist: arglist, close: i }
+            }
+            depth = depth - 1
+            push(cur, t)
+            saw = true
+        } else if t.text == "," and depth == 0 {
+            push(arglist, cur)
+            cur = []
+            saw = true
+        } else {
+            push(cur, t)
+            saw = true
+        }
+        i = i + 1
+    }
+    eprint("kaze-cpp: unterminated macro invocation")
+    exit(1)
+    return CppArgList { arglist: arglist, close: i }
+}
+
+cpp_match_paren(toks: [CppTok], open: int) int {
+    depth = 0
+    i = open
+    while i < len(toks) {
+        if toks[i].text == "(" {
+            depth = depth + 1
+        } else if toks[i].text == ")" {
+            depth = depth - 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return len(toks) - 1
+}
+
+// 展開結果の末尾が関数形式マクロ名で、その後ろに呼び出しの `(` が続くとき、
+// 両者を連結して再走査する（gcc の `#define A F` / `A(1)` → `1` に合わせる）。
+cpp_try_merge_call(st: CppState, expanded: [CppTok], toks: [CppTok], next_i: int, dis: map[str, bool]) CppMerge {
+    // マクロの展開結果として現れた defined（`#define D defined` など）。
+    if len(expanded) > 0 and st.if_mode {
+        last = expanded[len(expanded) - 1]
+        if last.text == "defined" and not cpp_undef_active(st, "defined") {
+            name = ""
+            nextp = next_i
+            if next_i < len(toks) and toks[next_i].text == "(" {
+                if next_i + 1 < len(toks) {
+                    name = toks[next_i + 1].text
+                }
+                nextp = cpp_match_paren(toks, next_i) + 1
+            } else if next_i < len(toks) {
+                name = toks[next_i].text
+                nextp = next_i + 1
+            }
+            if name != "" {
+                result: [CppTok] = []
+                k = 0
+                while k + 1 < len(expanded) {
+                    push(result, expanded[k])
+                    k = k + 1
+                }
+                if cpp_is_defined(st, name) {
+                    push(result, CppTok { text: "1", line: last.line, space: last.space, hide: last.hide })
+                } else {
+                    push(result, CppTok { text: "0", line: last.line, space: last.space, hide: last.hide })
+                }
+                return CppMerge { toks: result, merged: true, next: nextp }
+            }
+        }
+    }
+    if len(expanded) > 0 and next_i < len(toks) and toks[next_i].text == "(" {
+        last = expanded[len(expanded) - 1]
+        // `#define P _Pragma` のような別名も処理する。
+        if last.text == "_Pragma" {
+            if st.quiet {
+                // __VA_OPT__ の有無を調べる展開では _Pragma を働かせない。
+                return CppMerge { toks: expanded, merged: false, next: next_i }
+            }
+            close = cpp_match_paren(toks, next_i)
+            rawargs: [CppTok] = []
+            j = next_i + 1
+            while j < close and j < len(toks) {
+                push(rawargs, toks[j])
+                j = j + 1
+            }
+            expargs = cpp_expand_toks(st, rawargs, {})
+            content = cpp_pragma_unquote(cpp_concat_tokens(expargs))
+            line = cpp_pragma_text(st, content, st.phys_file)
+            result: [CppTok] = []
+            k = 0
+            while k + 1 < len(expanded) {
+                push(result, expanded[k])
+                k = k + 1
+            }
+            push(result, CppTok { text: cpp_pragma_marker() + line, line: last.line, space: last.space, hide: last.hide })
+            return CppMerge { toks: result, merged: true, next: close + 1 }
+        }
+        // `#define HI __has_include` のような別名も、直接書いた場合と同じに評価する。
+        if cpp_is_has_op(last.text) {
+            close = cpp_match_paren(toks, next_i)
+            argtoks: [CppTok] = []
+            j = next_i + 1
+            while j < close and j < len(toks) {
+                push(argtoks, toks[j])
+                j = j + 1
+            }
+            val = cpp_eval_has_num(st, last.text, argtoks)
+            result: [CppTok] = []
+            k = 0
+            while k + 1 < len(expanded) {
+                push(result, expanded[k])
+                k = k + 1
+            }
+            push(result, CppTok { text: to_str(val), line: last.line, space: last.space, hide: last.hide })
+            return CppMerge { toks: result, merged: true, next: close + 1 }
+        }
+        if cpp_macro_defined(st, last.text) and st.macros[last.text].kind == "function" and not cpp_hide_has(last.hide, last.text) and not has(dis, last.text) {
+            close = cpp_match_paren(toks, next_i)
+            combined: [CppTok] = []
+            for e in expanded {
+                push(combined, e)
+            }
+            j = next_i
+            while j <= close and j < len(toks) {
+                push(combined, toks[j])
+                j = j + 1
+            }
+            return CppMerge { toks: cpp_expand_toks(st, combined, {}), merged: true, next: close + 1 }
+        }
+    }
+    return CppMerge { toks: expanded, merged: false, next: next_i }
+}
+
+cpp_bind_varargs(m: CppMacro, arglist: [[CppTok]]) [CppTok] {
+    result: [CppTok] = []
+    fixed = len(m.params)
+    i = fixed
+    while i < len(arglist) {
+        if i > fixed {
+            push(result, CppTok { text: ",", line: 0, space: false, hide: "" })
+        }
+        for t in arglist[i] {
+            push(result, t)
+        }
+        i = i + 1
+    }
+    return result
+}
+
+cpp_arg_raw(m: CppMacro, arglist: [[CppTok]], varargs: [CppTok], name: str) [CppTok] {
+    if m.variadic and name == m.va_name {
+        return varargs
+    }
+    idx = cpp_param_index(m, name)
+    if idx >= 0 and idx < len(arglist) {
+        return arglist[idx]
+    }
+    return []
+}
+
+// 引数が # や ## のためだけに使われているかを調べる。
+// 使われていない引数は展開しない（中の _Pragma を実行しない）。
+// va_active が偽のときは、__VA_OPT__ の中は使われていないものとして扱う。
+cpp_tokens_use_normally(toks: [CppTok], name: str, va_active: bool) bool {
+    i = 0
+    while i < len(toks) {
+        if toks[i].text == "__VA_OPT__" and i + 1 < len(toks) and toks[i + 1].text == "(" {
+            close = cpp_match_paren(toks, i + 1)
+            if va_active {
+                inner: [CppTok] = []
+                j = i + 2
+                while j < close {
+                    push(inner, toks[j])
+                    j = j + 1
+                }
+                if cpp_tokens_use_normally(inner, name, true) {
+                    return true
+                }
+            }
+            i = close + 1
+            continue
+        }
+        if toks[i].text == name {
+            ok = true
+            if i > 0 and cpp_is_hash(toks[i - 1].text) {
+                ok = false
+            }
+            if i + 1 < len(toks) and cpp_is_hashhash(toks[i + 1].text) {
+                ok = false
+            }
+            if i > 0 and cpp_is_hashhash(toks[i - 1].text) {
+                ok = false
+            }
+            if ok {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+cpp_param_used_active(m: CppMacro, name: str, va_active: bool) bool {
+    return cpp_tokens_use_normally(m.body, name, va_active)
+}
+
+cpp_macro_has_va_opt(m: CppMacro) bool {
+    for t in m.body {
+        if t.text == "__VA_OPT__" {
+            return true
+        }
+    }
+    return false
+}
+
+// ---- 置換 ----
+
+cpp_substitute(st: CppState, m: CppMacro, sub: CppSubst, inv_line: int) [CppTok] {
+    return cpp_substitute_range(st, m, sub, m.body, inv_line)
+}
+
+cpp_substitute_range(st: CppState, m: CppMacro, sub: CppSubst, body: [CppTok], inv_line: int) [CppTok] {
+    raw_fixed = sub.raw_fixed
+    exp_fixed = sub.exp_fixed
+    raw_var = sub.raw_var
+    exp_var = sub.exp_var
+    // __VA_OPT__ を先に中身（空なら placemarker）へ置き換える。
+    // これで `x ## __VA_OPT__(y)` のような貼り合わせも通常の `##` として扱える。
+    work: [CppTok] = []
+    wk = 0
+    while wk < len(body) {
+        bt = body[wk]
+        if cpp_is_hash(bt.text) and wk + 2 < len(body) and body[wk + 1].text == "__VA_OPT__" and body[wk + 2].text == "(" {
+            // `#__VA_OPT__(...)` は文字列化として後で処理する。
+            close = cpp_match_paren(body, wk + 2)
+            j = wk
+            while j <= close and j < len(body) {
+                push(work, body[j])
+                j = j + 1
+            }
+            wk = close + 1
+            continue
+        }
+        if bt.text == "__VA_OPT__" and wk + 1 < len(body) and body[wk + 1].text == "(" {
+            close = cpp_match_paren(body, wk + 1)
+            if sub.va_active {
+                j = wk + 2
+                while j < close {
+                    push(work, body[j])
+                    j = j + 1
+                }
+            } else {
+                push(work, CppTok { text: "@@KAZE_EMPTY@@", line: bt.line, space: bt.space, hide: bt.hide })
+            }
+            wk = close + 1
+            continue
+        }
+        push(work, bt)
+        wk = wk + 1
+    }
+    body = work
+    out: [CppTok] = []
+    k = 0
+    while k < len(body) {
+        bt = body[k]
+        // `#__VA_OPT__(...)` は、可変引数があるときだけ中身を文字列化する。
+        if cpp_is_hash(bt.text) and k + 2 < len(body) and body[k + 1].text == "__VA_OPT__" and body[k + 2].text == "(" {
+            close = cpp_match_paren(body, k + 2)
+            inner: [CppTok] = []
+            j = k + 3
+            while j < close {
+                push(inner, body[j])
+                j = j + 1
+            }
+            text = "\"\""
+            if m.variadic and sub.va_active {
+                inner_out = cpp_substitute_range(st, m, sub, inner, inv_line)
+                text = cpp_stringify_packs(inner_out)
+            }
+            push(out, CppTok { text: text, line: inv_line, space: bt.space, hide: cpp_hide_add(bt.hide, m.name) })
+            k = close + 1
+            continue
+        }
+        if cpp_is_hash(bt.text) and k + 1 < len(body) {
+            pname = body[k + 1].text
+            idx = cpp_param_index(m, pname)
+            isva = m.variadic and pname == m.va_name
+            if idx >= 0 or isva {
+                raw = cpp_arg_raw(m, raw_fixed, raw_var, pname)
+                push(out, CppTok { text: cpp_stringify_packs(raw), line: inv_line, space: bt.space, hide: cpp_hide_add(bt.hide, m.name) })
+                k = k + 2
+                continue
+            }
+        }
+        // `__VA_OPT__(...)` は、可変引数の展開結果が空でないときだけ中身を残す。
+        if bt.text == "__VA_OPT__" and k + 1 < len(body) and body[k + 1].text == "(" {
+            close = cpp_match_paren(body, k + 1)
+            if m.variadic and sub.va_active {
+                inner: [CppTok] = []
+                j = k + 2
+                while j < close {
+                    push(inner, body[j])
+                    j = j + 1
+                }
+                inner_out = cpp_substitute_range(st, m, sub, inner, inv_line)
+                for t in inner_out {
+                    push(out, t)
+                }
+            }
+            k = close + 1
+            continue
+        }
+        if cpp_is_hashhash(bt.text) {
+            if k + 1 >= len(body) {
+                k = k + 1
+                continue
+            }
+            rt = body[k + 1]
+            ridx = cpp_param_index(m, rt.text)
+            rva = m.variadic and rt.text == m.va_name
+            right_raw: [CppTok] = []
+            right_empty = false
+            if rt.text == "@@KAZE_EMPTY@@" {
+                right_empty = true
+            } else if ridx >= 0 {
+                right_raw = cpp_arg_raw(m, raw_fixed, raw_var, rt.text)
+                right_empty = len(right_raw) == 0
+            } else if rva {
+                right_raw = raw_var
+                right_empty = len(right_raw) == 0
+            } else {
+                push(right_raw, CppTok { text: rt.text, line: inv_line, space: rt.space, hide: cpp_hide_add(rt.hide, m.name) })
+            }
+            if rva and right_empty {
+                // GNU 拡張 `, ## __VA_ARGS__`: 可変引数が「無い」ときだけカンマを消す。
+                // 空の引数として「ある」ときはカンマを残す（gcc と同じ）。
+                if not sub.va_present {
+                    if len(out) > 0 and out[len(out) - 1].text == "," {
+                        pop(out)
+                    } else if len(out) > 0 and out[len(out) - 1].text == "@@KAZE_EMPTY@@" {
+                        pop(out)
+                    }
+                }
+                k = k + 2
+                continue
+            }
+            if len(out) == 0 {
+                for t in right_raw {
+                    push(out, cpp_tok_hide(t, m.name))
+                }
+                k = k + 2
+                continue
+            }
+            left = pop(out)
+            left_empty = left.text == "@@KAZE_EMPTY@@"
+            if right_empty {
+                if not left_empty {
+                    push(out, left)
+                }
+                k = k + 2
+                continue
+            }
+            if left_empty {
+                for t in right_raw {
+                    push(out, cpp_tok_hide(t, m.name))
+                }
+            } else if rva and left.text == "," {
+                push(out, left)
+                for t in right_raw {
+                    push(out, cpp_tok_hide(t, m.name))
+                }
+            } else {
+                pasted = cpp_paste(left.text, right_raw[0].text)
+                if pasted != "" {
+                    if has(st.poison, pasted) and st.poison[pasted] {
+                        cpp_poison_fail(pasted)
+                    }
+                    push(out, CppTok { text: pasted, line: inv_line, space: left.space, hide: cpp_hide_add(left.hide, m.name) })
+                }
+                j = 1
+                while j < len(right_raw) {
+                    push(out, cpp_tok_hide(right_raw[j], m.name))
+                    j = j + 1
+                }
+            }
+            k = k + 2
+            continue
+        }
+        idx = cpp_param_index(m, bt.text)
+        isva = m.variadic and bt.text == m.va_name
+        if idx >= 0 or isva {
+            raw = cpp_arg_raw(m, raw_fixed, raw_var, bt.text)
+            adjacent = false
+            if k + 1 < len(body) and cpp_is_hashhash(body[k + 1].text) {
+                adjacent = true
+            }
+            if adjacent {
+                if len(raw) == 0 {
+                    push(out, CppTok { text: "@@KAZE_EMPTY@@", line: inv_line, space: bt.space, hide: cpp_hide_add(bt.hide, m.name) })
+                } else {
+                    for t in raw {
+                        push(out, cpp_tok_hide(t, m.name))
+                    }
+                }
+            } else {
+                if m.variadic and bt.text == m.va_name {
+                    for t in exp_var {
+                        push(out, cpp_tok_hide(t, m.name))
+                    }
+                } else if idx >= 0 {
+                    for t in exp_fixed[idx] {
+                        push(out, cpp_tok_hide(t, m.name))
+                    }
+                }
+            }
+            k = k + 1
+            continue
+        }
+        push(out, CppTok { text: bt.text, line: inv_line, space: bt.space, hide: cpp_hide_add(bt.hide, m.name) })
+        k = k + 1
+    }
+    result: [CppTok] = []
+    for t in out {
+        if t.text != "@@KAZE_EMPTY@@" {
+            push(result, t)
+        }
+    }
+    return result
+}
+
+cpp_undef_active(st: CppState, name: str) bool {
+    return has(st.undef, name) and st.undef[name]
+}
+
+cpp_basename(path: str) str {
+    i = len(path) - 1
+    while i >= 0 {
+        if char_at(path, i) == "/" {
+            return substr(path, i + 1, len(path) - i - 1)
+        }
+        i = i - 1
+    }
+    return path
+}
+
+cpp_quote_str(text: str) str {
+    escaped = replace(text, "\\", "\\\\")
+    escaped = replace(escaped, "\"", "\\\"")
+    return "\"" + escaped + "\""
+}
+
+// ---- poison / #assert / #embed ----
+
+cpp_is_literal_tok(text: str) bool {
+    if len(text) == 0 {
+        return false
+    }
+    i = 0
+    while i < len(text) {
+        ch = char_at(text, i)
+        if ch == "\"" or ch == "'" {
+            return true
+        }
+        if not (ch == "L" or ch == "u" or ch == "U" or ch == "8" or ch == "R") {
+            return false
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 行末で閉じなかった文字・文字列リテラル（gcc はエラーにせず行末まで出力する）。
+cpp_literal_ends_line(text: str) bool {
+    if len(text) == 0 {
+        return false
+    }
+    q = ""
+    i = 0
+    while i < len(text) {
+        ch = char_at(text, i)
+        if ch == "\"" or ch == "'" {
+            q = ch
+            break
+        }
+        if not (ch == "L" or ch == "u" or ch == "U" or ch == "8" or ch == "R") {
+            return false
+        }
+        i = i + 1
+    }
+    if q == "" {
+        return false
+    }
+    return char_at(text, len(text) - 1) != q
+}
+
+cpp_poison_fail(name: str) {
+    eprint("kaze-cpp: error: attempt to use poisoned '" + name + "'")
+    exit(1)
+}
+
+cpp_poison_tok(st: CppState, t: CppTok) {
+    if cpp_is_literal_tok(t.text) {
+        return
+    }
+    if has(st.poison, t.text) and st.poison[t.text] {
+        cpp_poison_fail(t.text)
+    }
+}
+
+cpp_poison_scan(st: CppState, toks: [CppTok], start: int) {
+    i = start
+    while i < len(toks) {
+        cpp_poison_tok(st, toks[i])
+        i = i + 1
+    }
+}
+
+cpp_assert_key(name: str, value: str) str {
+    return name + "(" + value + ")"
+}
+
+// #assert の値はトークン列として保存する。空白の有無は保ち、個数は 1 個に縮める。
+cpp_assert_value(toks: [CppTok], start: int, close: int) str {
+    value = ""
+    first = true
+    i = start
+    while i < close {
+        if not first and toks[i].space {
+            value = value + " "
+        }
+        value = value + toks[i].text
+        first = false
+        i = i + 1
+    }
+    return value
+}
+
+cpp_assert_add(st: CppState, toks: [CppTok]) {
+    // gcc と同じく、値の無い #assert（#assert m / #assert m()）はエラー。
+    if len(toks) < 6 or toks[3].text != "(" {
+        eprint("kaze-cpp: invalid #assert directive")
+        exit(1)
+    }
+    close = cpp_match_paren(toks, 3)
+    if close <= 4 {
+        eprint("kaze-cpp: invalid #assert directive")
+        exit(1)
+    }
+    name = toks[2].text
+    value = cpp_assert_value(toks, 4, close)
+    st.asserts[cpp_assert_key(name, value)] = true
+}
+
+// `#if #名前` は、その名前の値が 1 つでもあれば真。
+cpp_assert_any(st: CppState, name: str) bool {
+    prefix = name + "("
+    for key in keys(st.asserts) {
+        if starts_with(key, prefix) and st.asserts[key] {
+            return true
+        }
+    }
+    return false
+}
+
+cpp_assert_remove(st: CppState, toks: [CppTok]) {
+    if len(toks) < 3 {
+        return
+    }
+    name = toks[2].text
+    prefix = name + "("
+    exact = ""
+    has_value = false
+    if len(toks) >= 5 and toks[3].text == "(" {
+        close = cpp_match_paren(toks, 3)
+        exact = cpp_assert_key(name, cpp_assert_value(toks, 4, close))
+        has_value = true
+    }
+    next: map[str, bool] = {}
+    for key in keys(st.asserts) {
+        if has_value {
+            if key != exact {
+                next[key] = st.asserts[key]
+            }
+        } else if not starts_with(key, prefix) {
+            next[key] = st.asserts[key]
+        }
+    }
+    st.asserts = next
+}
+
+cpp_embed_arg_name(text: str) str {
+    if len(text) >= 4 and starts_with(text, "__") and ends_with(text, "__") {
+        return substr(text, 2, len(text) - 4)
+    }
+    return text
+}
+
+cpp_tok_is_float(text: str) bool {
+    if len(text) == 0 or not cpp_char_set_digit(char_at(text, 0)) {
+        return false
+    }
+    if contains(text, ".") or contains(text, "p") or contains(text, "P") {
+        return true
+    }
+    if starts_with(text, "0x") or starts_with(text, "0X") {
+        return false
+    }
+    return contains(text, "e") or contains(text, "E")
+}
+
+cpp_embed_limit(st: CppState, inner: [CppTok]) CppEmbedLimit {
+    result = CppEmbedLimit { value: 0, ok: true }
+    exp = cpp_expand_toks(st, inner, {})
+    texts: [str] = []
+    for t in exp {
+        if cpp_is_ident_text(t.text) or cpp_tok_is_float(t.text) {
+            result.ok = false
+            return result
+        }
+        push(texts, t.text)
+    }
+    if len(texts) == 0 {
+        result.ok = false
+        return result
+    }
+    val = cpp_parse_expr_tokens(texts)
+    if val.v < 0 {
+        // 符号なし 64 ビットの上限（18446744073709551615ULL など）まで受け付ける。
+        if val.u {
+            result.value = 9223372036854775807
+            return result
+        }
+        result.ok = false
+        return result
+    }
+    result.value = val.v
+    return result
+}
+
+cpp_parse_embed(st: CppState, toks: [CppTok], start: int) CppEmbed {
+    e = CppEmbed {
+        target: "",
+        limit: 0,
+        has_limit: false,
+        prefix: [],
+        suffix: [],
+        if_empty: [],
+        has_prefix: false,
+        has_suffix: false,
+        has_if_empty: false,
+        quoted: true,
+        bad: ""
+    }
+    if start >= len(toks) {
+        e.bad = "missing file"
+        return e
+    }
+    first = toks[start].text
+    i = start + 1
+    if len(first) >= 2 and char_at(first, 0) == "\"" and char_at(first, len(first) - 1) == "\"" {
+        e.target = substr(first, 1, len(first) - 2)
+        e.quoted = true
+    } else if first == "<" {
+        name = ""
+        i = start + 1
+        found_close = false
+        while i < len(toks) {
+            if toks[i].text == ">" {
+                found_close = true
+                break
+            }
+            name = name + toks[i].text
+            i = i + 1
+        }
+        if not found_close {
+            e.bad = "missing '>'"
+            return e
+        }
+        e.target = name
+        e.quoted = false
+        i = i + 1
+    } else {
+        e.bad = "invalid header name"
+        return e
+    }
+    while i < len(toks) {
+        raw = toks[i].text
+        name = cpp_embed_arg_name(raw)
+        if i + 1 >= len(toks) or toks[i + 1].text != "(" {
+            e.bad = raw
+            return e
+        }
+        close = cpp_match_paren(toks, i + 1)
+        inner: [CppTok] = []
+        j = i + 2
+        while j < close {
+            push(inner, toks[j])
+            j = j + 1
+        }
+        if name == "limit" {
+            if e.has_limit {
+                e.bad = "duplicate limit"
+                return e
+            }
+            lim = cpp_embed_limit(st, inner)
+            if not lim.ok {
+                e.bad = "invalid limit"
+                return e
+            }
+            e.limit = lim.value
+            e.has_limit = true
+        } else if name == "prefix" {
+            if e.has_prefix {
+                e.bad = "duplicate prefix"
+                return e
+            }
+            e.prefix = inner
+            e.has_prefix = true
+        } else if name == "suffix" {
+            if e.has_suffix {
+                e.bad = "duplicate suffix"
+                return e
+            }
+            e.suffix = inner
+            e.has_suffix = true
+        } else if name == "if_empty" {
+            if e.has_if_empty {
+                e.bad = "duplicate if_empty"
+                return e
+            }
+            e.if_empty = inner
+            e.has_if_empty = true
+        } else {
+            e.bad = raw
+            return e
+        }
+        i = close + 1
+    }
+    return e
+}
+
+// `#embed HDR ...` の対象を `#include` と同じくマクロ展開する。
+cpp_parse_embed_arg(st: CppState, toks: [CppTok], start: int) CppEmbed {
+    if start < len(toks) {
+        first = toks[start].text
+        direct = first == "<"
+        if len(first) >= 2 and char_at(first, 0) == "\"" and char_at(first, len(first) - 1) == "\"" {
+            direct = true
+        }
+        if direct {
+            return cpp_parse_embed(st, toks, start)
+        }
+    }
+    rest: [CppTok] = []
+    i = start
+    while i < len(toks) {
+        push(rest, toks[i])
+        i = i + 1
+    }
+    expanded = cpp_expand_toks(st, rest, {})
+    return cpp_parse_embed(st, expanded, 0)
+}
+
+cpp_embed_find(st: CppState, target: str, quoted: bool) str {
+    if quoted {
+        dir = path_dirname(st.phys_file)
+        if dir == "" {
+            dir = "."
+        }
+        cand = path_join(dir, target)
+        if file_exists(cand) {
+            return cand
+        }
+    } else {
+        // gcc 16.2.1 の `#embed <...>` は絶対パスだけをそのまま探す。
+        if starts_with(target, "/") and file_exists(target) {
+            return target
+        }
+        return ""
+    }
+    for d in st.dirs {
+        cand = path_join(d, target)
+        if file_exists(cand) {
+            return cand
+        }
+    }
+    return ""
+}
+
+cpp_embed_join(st: CppState, toks: [CppTok]) str {
+    exp = cpp_expand_toks(st, toks, {})
+    parts: [str] = []
+    for t in exp {
+        push(parts, t.text)
+    }
+    return cpp_join_lines(parts, " ")
+}
+
+cpp_shell_quote(text: str) str {
+    return "'" + replace(text, "'", "'\\''") + "'"
+}
+
+// ファイルの全バイトを 0〜255 の値で返す。NUL も含めて数える。
+cpp_embed_bytes(path: str) [int] {
+    text = exec("od -An -v -t u1 " + cpp_shell_quote(path))
+    text = replace(text, "\n", " ")
+    parts = split(text, " ")
+    out: [int] = []
+    for p in parts {
+        if p != "" {
+            push(out, to_int(p))
+        }
+    }
+    return out
+}
+
+cpp_embed_body(bytes: [int], count: int) str {
+    parts: [str] = []
+    i = 0
+    while i < count {
+        push(parts, to_str(bytes[i]))
+        i = i + 1
+    }
+    return cpp_join_lines(parts, ",")
+}
+
+cpp_embed_count(e: CppEmbed, total: int) int {
+    n = total
+    if e.has_limit {
+        if e.limit <= 0 {
+            return 0
+        }
+        if e.limit < n {
+            n = e.limit
+        }
+    }
+    return n
+}
+
+cpp_embed_output(st: CppState, e: CppEmbed) str {
+    found = cpp_embed_find(st, e.target, e.quoted)
+    if found == "" {
+        eprint("kaze-cpp: cannot find embed file '" + e.target + "'")
+        exit(1)
+    }
+    bytes = cpp_embed_bytes(found)
+    n = cpp_embed_count(e, len(bytes))
+    if n == 0 {
+        if e.has_if_empty {
+            return cpp_embed_join(st, e.if_empty)
+        }
+        return ""
+    }
+    body = cpp_embed_body(bytes, n)
+    result = body
+    if e.has_prefix {
+        pre = cpp_embed_join(st, e.prefix)
+        if pre != "" {
+            result = pre + " " + result
+        }
+    }
+    if e.has_suffix {
+        suf = cpp_embed_join(st, e.suffix)
+        if suf != "" {
+            result = result + " " + suf
+        }
+    }
+    return result
+}
+
+cpp_eval_has_num(st: CppState, op: str, argtoks: [CppTok]) int {
+    if op != "__has_embed" {
+        if op == "__has_attribute" or op == "__has_c_attribute" or op == "__has_cpp_attribute" {
+            arg = cpp_has_arg_text(st, argtoks)
+            base = cpp_has_base_name(arg)
+            has_ns = contains(arg, "::")
+            // gcc 16.2.1 は名前空間なしの標準属性に日付の値を返す。
+            // `_Noreturn` / `noreturn` / `__noreturn__` は 202311。
+            // `gnu::` などを付けた場合は従来どおり 1（表に無い名前は 0）。
+            if not has_ns and (base == "noreturn" or base == "_Noreturn") {
+                return 202311
+            }
+        }
+        if cpp_eval_has_op(st, op, argtoks) {
+            return 1
+        }
+        return 0
+    }
+    e = cpp_parse_embed_arg(st, argtoks, 0)
+    if e.bad != "" {
+        // limit の誤りと、ファイル名が文字列でも <...> でもない場合はエラー。
+        // 知らない引数（__limit__ 以外の名前）は gcc と同じく 0 として扱う。
+        if contains(e.bad, "limit") or e.bad == "invalid header name" or e.bad == "missing '>'" or e.bad == "missing file" {
+            eprint("kaze-cpp: __has_embed: embed argument error: " + e.bad)
+            exit(1)
+        }
+        return 0
+    }
+    found = cpp_embed_find(st, e.target, e.quoted)
+    if found == "" {
+        return 0
+    }
+    bytes = cpp_embed_bytes(found)
+    if cpp_embed_count(e, len(bytes)) == 0 {
+        return 2
+    }
+    return 1
+}
+
+cpp_paren_depth(toks: [CppTok]) int {
+    depth = 0
+    for t in toks {
+        if t.text == "(" {
+            depth = depth + 1
+        } else if t.text == ")" {
+            depth = depth - 1
+        }
+    }
+    return depth
+}
+
+// 置換後の本体に閉じていない `(` が残るとき、後ろのトークンと合わせて展開する。
+cpp_expand_body_tail(st: CppState, body: [CppTok], toks: [CppTok], start: int) CppMerge {
+    combined: [CppTok] = []
+    for t in body {
+        push(combined, t)
+    }
+    depth = cpp_paren_depth(body)
+    j = start
+    while j < len(toks) and depth > 0 {
+        t = toks[j]
+        push(combined, t)
+        if t.text == "(" {
+            depth = depth + 1
+        } else if t.text == ")" {
+            depth = depth - 1
+        }
+        j = j + 1
+    }
+    expanded = cpp_expand_toks(st, combined, {})
+    return cpp_try_merge_call(st, expanded, toks, j, {})
+}
+
+// __VA_OPT__ の有無を調べるための展開。_Pragma を働かせず、__COUNTER__ も進めない。
+cpp_expand_probe(st: CppState, toks: [CppTok]) [CppTok] {
+    saved = st.quiet
+    saved_counter = st.counter
+    st.quiet = true
+    exp = cpp_expand_toks(st, toks, {})
+    st.counter = saved_counter
+    st.quiet = saved
+    return exp
+}
+
+cpp_expand_toks(st: CppState, toks: [CppTok], disabled: map[str, bool]) [CppTok] {
+    out: [CppTok] = []
+    i = 0
+    while i < len(toks) {
+        t = toks[i]
+        // #if の中の defined（マクロの展開結果として現れたものも含む）。
+        // オペランドのマクロは展開しない。
+        if st.if_mode and t.text == "defined" and not cpp_undef_active(st, t.text) {
+            if i + 1 >= len(toks) {
+                // マクロ本体だけを展開したときは、後ろのトークンと合わせて判定する。
+                push(out, t)
+                i = i + 1
+                continue
+            }
+            name = ""
+            next_i = i + 1
+            if toks[i + 1].text == "(" {
+                if i + 2 < len(toks) {
+                    name = toks[i + 2].text
+                }
+                next_i = i + 4
+            } else if i + 1 < len(toks) {
+                name = toks[i + 1].text
+                next_i = i + 2
+            }
+            if cpp_is_defined(st, name) {
+                push(out, CppTok { text: "1", line: t.line, space: t.space, hide: t.hide })
+            } else {
+                push(out, CppTok { text: "0", line: t.line, space: t.space, hide: t.hide })
+            }
+            i = next_i
+            continue
+        }
+        if t.text == "__LINE__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: to_str(t.line), line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__FILE__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: cpp_quote_str(st.cur_file), line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__FILE_NAME__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: cpp_quote_str(cpp_basename(st.cur_file)), line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__INCLUDE_LEVEL__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: to_str(st.include_level), line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__BASE_FILE__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: cpp_quote_str(st.base_file), line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__COUNTER__" and not cpp_undef_active(st, t.text) {
+            value = st.counter
+            if not st.quiet {
+                st.counter = st.counter + 1
+            }
+            push(out, CppTok { text: to_str(value), line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__DATE__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: "\"Dec 12 2026\"", line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__TIME__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: "\"19:08:06\"", line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        if t.text == "__TIMESTAMP__" and not cpp_undef_active(st, t.text) {
+            push(out, CppTok { text: "\"Sat Dec 12 19:08:06 2026\"", line: t.line, space: t.space, hide: t.hide })
+            i = i + 1
+            continue
+        }
+        // _Pragma は現れた時点で処理する(後続のマクロ展開に影響する)。
+        if t.text == "_Pragma" and i + 1 < len(toks) and toks[i + 1].text == "(" {
+            if st.quiet {
+                // __VA_OPT__ の有無だけを調べるときは、_Pragma を普通のトークンとして残す。
+                push(out, t)
+                i = i + 1
+                continue
+            }
+            close = cpp_match_paren(toks, i + 1)
+            rawargs: [CppTok] = []
+            j = i + 2
+            while j < close and j < len(toks) {
+                push(rawargs, toks[j])
+                j = j + 1
+            }
+            expargs = cpp_expand_toks(st, rawargs, {})
+            content = cpp_pragma_unquote(cpp_concat_tokens(expargs))
+            line = cpp_pragma_text(st, content, st.phys_file)
+            push(out, CppTok { text: cpp_pragma_marker() + line, line: t.line, space: t.space, hide: t.hide })
+            i = close + 1
+            continue
+        }
+        // マクロ展開で生成された __has_* も、ここで 0/1 に評価する。
+        if cpp_is_has_op(t.text) and i + 1 < len(toks) and toks[i + 1].text == "(" {
+            j = i + 2
+            depth = 0
+            argtoks: [CppTok] = []
+            while j < len(toks) {
+                if toks[j].text == "(" {
+                    depth = depth + 1
+                    push(argtoks, toks[j])
+                } else if toks[j].text == ")" {
+                    if depth == 0 {
+                        break
+                    }
+                    depth = depth - 1
+                    push(argtoks, toks[j])
+                } else {
+                    push(argtoks, toks[j])
+                }
+                j = j + 1
+            }
+            val = cpp_eval_has_num(st, t.text, argtoks)
+            push(out, CppTok { text: to_str(val), line: t.line, space: t.space, hide: t.hide })
+            i = j + 1
+            continue
+        }
+        if cpp_macro_defined(st, t.text) and not cpp_hide_has(t.hide, t.text) and not has(disabled, t.text) {
+            m = st.macros[t.text]
+            if m.kind == "object" {
+                hide = cpp_hide_add(t.hide, t.text)
+                body_in: [CppTok] = []
+                for bt in m.body {
+                    push(body_in, CppTok { text: bt.text, line: t.line, space: bt.space, hide: cpp_hide_merge(hide, bt.hide) })
+                }
+                sub = CppSubst {
+                    raw_fixed: [],
+                    exp_fixed: [],
+                    raw_var: [],
+                    exp_var: [],
+                    va_present: false,
+                    va_active: false
+                }
+                body = cpp_substitute_range(st, m, sub, body_in, t.line)
+                merged = cpp_expand_body_tail(st, body, toks, i + 1)
+                for e in merged.toks {
+                    push(out, e)
+                }
+                i = merged.next
+                continue
+            }
+            if i + 1 < len(toks) and toks[i + 1].text == "(" {
+                parsed = cpp_collect_args(toks, i + 1)
+                raw_fixed: [[CppTok]] = []
+                exp_fixed: [[CppTok]] = []
+                raw_var: [CppTok] = []
+                exp_var: [CppTok] = []
+                va_active = false
+                if m.variadic {
+                    raw_var = cpp_bind_varargs(m, parsed.arglist)
+                    if cpp_macro_has_va_opt(m) {
+                        probe = cpp_expand_probe(st, raw_var)
+                        va_active = len(probe) > 0
+                    }
+                }
+                pi = 0
+                while pi < len(m.params) {
+                    raw: [CppTok] = []
+                    if pi < len(parsed.arglist) {
+                        raw = parsed.arglist[pi]
+                    }
+                    push(raw_fixed, raw)
+                    if cpp_param_used_active(m, m.params[pi], va_active) {
+                        push(exp_fixed, cpp_expand_toks(st, raw, {}))
+                    } else {
+                        push(exp_fixed, [])
+                    }
+                    pi = pi + 1
+                }
+                if m.variadic and cpp_param_used_active(m, m.va_name, va_active) {
+                    exp_var = cpp_expand_toks(st, raw_var, {})
+                }
+                va_present = len(parsed.arglist) > len(m.params)
+                sub = CppSubst {
+                    raw_fixed: raw_fixed,
+                    exp_fixed: exp_fixed,
+                    raw_var: raw_var,
+                    exp_var: exp_var,
+                    va_present: va_present,
+                    va_active: va_active
+                }
+                body = cpp_substitute(st, m, sub, t.line)
+                merged = cpp_expand_body_tail(st, body, toks, parsed.close + 1)
+                for e in merged.toks {
+                    push(out, e)
+                }
+                i = merged.next
+                continue
+            }
+            push(out, t)
+            i = i + 1
+            continue
+        }
+        push(out, t)
+        i = i + 1
+    }
+    return out
+}
+
+cpp_expand(st: CppState, toks: [str], disabled: map[str, bool]) [str] {
+    ct: [CppTok] = []
+    for text in toks {
+        push(ct, CppTok { text: text, line: st.cur_line, space: false, hide: "" })
+    }
+    expanded = cpp_expand_toks(st, ct, disabled)
+    out: [str] = []
+    for t in expanded {
+        push(out, t.text)
+    }
+    return out
+}
+
+// ---- 出力 ----
+
+cpp_pragma_unquote(raw: str) str {
+    text = raw
+    if len(text) > 0 and char_at(text, 0) == "L" {
+        text = substr(text, 1, len(text) - 1)
+    }
+    if len(text) >= 2 and char_at(text, 0) == "\"" and char_at(text, len(text) - 1) == "\"" {
+        text = substr(text, 1, len(text) - 2)
+    }
+    out = ""
+    i = 0
+    while i < len(text) {
+        ch = char_at(text, i)
+        if ch == "\\" and i + 1 < len(text) {
+            nxt = char_at(text, i + 1)
+            if nxt == "\"" or nxt == "\\" {
+                out = out + nxt
+                i = i + 2
+                continue
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+cpp_pragma_marker() str {
+    return "@@KAZE_PRAGMA@@"
+}
+
+cpp_pragma_marker_text(text: str) str {
+    return substr(text, 15, len(text) - 15)
+}
+
+cpp_pragma_text(st: CppState, content: str, path: str) str {
+    lines = cpp_tokenize("#pragma " + content)
+    if len(lines) == 0 {
+        return ""
+    }
+    toks = lines[0].toks
+    if len(toks) >= 3 and toks[2].text == "once" {
+        st.once[path_normalize(path)] = true
+        return ""
+    }
+    if len(toks) >= 4 and toks[2].text == "GCC" {
+        if toks[3].text == "error" {
+            msg = ""
+            i = 4
+            while i < len(toks) {
+                msg = msg + toks[i].text + " "
+                i = i + 1
+            }
+            eprint("kaze-cpp: error: " + trim(msg))
+            exit(1)
+        }
+        if toks[3].text == "warning" or toks[3].text == "dependency" {
+            return ""
+        }
+        if toks[3].text == "poison" {
+            i = 4
+            while i < len(toks) {
+                st.poison[toks[i].text] = true
+                i = i + 1
+            }
+            return ""
+        }
+    }
+    if len(toks) >= 4 and toks[2].text == "GCC" and toks[3].text == "system_header" {
+        return ""
+    }
+    if len(toks) >= 3 and toks[2].text == "push_macro" {
+        name = cpp_pragma_macro_name(toks, 3)
+        if name != "" {
+            cpp_push_macro(st, name)
+        }
+        return ""
+    }
+    if len(toks) >= 3 and toks[2].text == "pop_macro" {
+        name = cpp_pragma_macro_name(toks, 3)
+        if name != "" {
+            cpp_pop_macro(st, name)
+        }
+        return ""
+    }
+    // 本文は文字列の中身をそのまま使う（再トークン化して空白を挟まない）。
+    return "#pragma " + content
+}
+
+// 前処理器のトークナイザは空白として扱わない制御文字（改頁など）を
+// 1 文字のトークンとして出す。collect モードでは構文に意味を持たないので捨てる。
+cpp_is_ignorable_token(text: str) bool {
+    if text == "" {
+        return true
+    }
+    if len(text) != 1 {
+        return false
+    }
+    if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789", text) {
+        return false
+    }
+    if contains("{}[]();,.:?+-*/%&|^!<>=~#", text) {
+        return false
+    }
+    return true
+}
+
+cpp_emit_tokens(st: CppState, toks: [CppTok]) {
+    expanded = cpp_expand_toks(st, toks, {})
+    if st.collect {
+        i = 0
+        while i < len(expanded) {
+            t = expanded[i]
+            if starts_with(t.text, cpp_pragma_marker()) {
+                content = cpp_pragma_marker_text(t.text)
+                if starts_with(content, "#pragma ") {
+                    content = substr(content, 8, len(content) - 8)
+                }
+                if content != "" {
+                    push(st.ptoks, CTok { text: content, file: st.cur_file, line: t.line, pragma: true })
+                }
+                i = i + 1
+                continue
+            }
+            if t.text == "_Pragma" and i + 1 < len(expanded) and expanded[i + 1].text == "(" {
+                close = cpp_match_paren(expanded, i + 1)
+                argtoks: [CppTok] = []
+                j = i + 2
+                while j < close and j < len(expanded) {
+                    push(argtoks, expanded[j])
+                    j = j + 1
+                }
+                content = cpp_pragma_unquote(cpp_concat_tokens(argtoks))
+                line = cpp_pragma_text(st, content, st.phys_file)
+                if line != "" {
+                    push(st.ptoks, CTok { text: content, file: st.cur_file, line: t.line, pragma: true })
+                }
+                i = close + 1
+                continue
+            }
+            if t.text != "" and t.text != "@@KAZE_EMPTY@@" and not cpp_is_ignorable_token(t.text) {
+                if t.hide == "" {
+                    cpp_poison_tok(st, t)
+                }
+                push(st.ptoks, CTok { text: t.text, file: st.cur_file, line: t.line, pragma: false })
+            }
+            i = i + 1
+        }
+        return
+    }
+    parts: [str] = []
+    i = 0
+    while i < len(expanded) {
+        t = expanded[i]
+        if starts_with(t.text, cpp_pragma_marker()) {
+            if len(parts) > 0 {
+                push(st.out, cpp_join_lines(parts, " "))
+                parts = []
+            }
+            content = cpp_pragma_marker_text(t.text)
+            if content != "" {
+                push(st.out, content)
+            }
+            i = i + 1
+            continue
+        }
+        if t.text == "_Pragma" and i + 1 < len(expanded) and expanded[i + 1].text == "(" {
+            close = cpp_match_paren(expanded, i + 1)
+            argtoks: [CppTok] = []
+            j = i + 2
+            while j < close and j < len(expanded) {
+                push(argtoks, expanded[j])
+                j = j + 1
+            }
+            if len(parts) > 0 {
+                push(st.out, cpp_join_lines(parts, " "))
+                parts = []
+            }
+            content = cpp_pragma_unquote(cpp_concat_tokens(argtoks))
+            line = cpp_pragma_text(st, content, st.phys_file)
+            if line != "" {
+                push(st.out, line)
+            }
+            i = close + 1
+            continue
+        }
+        if t.text != "" and t.text != "@@KAZE_EMPTY@@" {
+            // マクロ展開で現れた名前は poison の対象外（gcc と同じ）。
+            // _Pragma("GCC poison ...") で後から毒にした名前も、ここで止める。
+            if t.hide == "" {
+                cpp_poison_tok(st, t)
+            }
+            push(parts, t.text)
+            // 閉じないリテラルは行末で終わるので、ここで出力行を区切る。
+            if cpp_literal_ends_line(t.text) {
+                push(st.out, cpp_join_lines(parts, " "))
+                parts = []
+            }
+        }
+        i = i + 1
+    }
+    if len(parts) > 0 {
+        push(st.out, cpp_join_lines(parts, " "))
+    }
+}
+
+// ---- __has_* ----
+
+cpp_is_has_op(text: str) bool {
+    return text == "__has_include" or text == "__has_include_next" or text == "__has_attribute" or text == "__has_builtin" or text == "__has_c_attribute" or text == "__has_feature" or text == "__has_extension" or text == "__has_cpp_attribute" or text == "__has_embed"
+}
+
+cpp_is_dynamic_defined(text: str) bool {
+    return text == "__FILE__" or text == "__FILE_NAME__" or text == "__LINE__" or text == "__DATE__" or text == "__TIME__" or text == "__TIMESTAMP__" or text == "__BASE_FILE__" or text == "__INCLUDE_LEVEL__" or text == "__COUNTER__"
+}
+
+cpp_is_defined(st: CppState, name: str) bool {
+    if cpp_undef_active(st, name) {
+        return false
+    }
+    if cpp_macro_defined(st, name) {
+        return true
+    }
+    if cpp_is_dynamic_defined(name) {
+        return true
+    }
+    return cpp_is_has_op(name)
+}
+
+cpp_concat_tokens(toks: [CppTok]) str {
+    texts: [str] = []
+    for t in toks {
+        push(texts, t.text)
+    }
+    return cpp_join_lines(texts, "")
+}
+
+cpp_attr_strip(base: str) str {
+    if len(base) >= 4 and starts_with(base, "__") and ends_with(base, "__") {
+        return substr(base, 2, len(base) - 4)
+    }
+    return base
+}
+
+cpp_has_table_value(st: CppState, op: str, name: str) bool {
+    if op == "__has_attribute" or op == "__has_c_attribute" or op == "__has_cpp_attribute" {
+        // 名前空間を分けて判定する（gcc と同じ）。
+        sep = -1
+        i = 0
+        while i + 1 < len(name) {
+            if char_at(name, i) == ":" and char_at(name, i + 1) == ":" {
+                sep = i
+                break
+            }
+            i = i + 1
+        }
+        ns = ""
+        base = name
+        if sep >= 0 {
+            ns = substr(name, 0, sep)
+            base = substr(name, sep + 2, len(name) - sep - 2)
+        }
+        base = cpp_attr_strip(base)
+        if ns != "" {
+            // gcc が受け付けるのは gnu / __gnu__ だけ。
+            if ns != "gnu" and ns != "__gnu__" {
+                return false
+            }
+            // この 2 つは gnu:: では登録されていない。
+            if base == "maybe_unused" or base == "nodiscard" {
+                return false
+            }
+            if has(st.has_attribute, base) {
+                return st.has_attribute[base]
+            }
+            return false
+        }
+        if op == "__has_attribute" {
+            if has(st.has_attribute, base) {
+                return st.has_attribute[base]
+            }
+            return false
+        }
+        if op == "__has_c_attribute" {
+            if has(st.has_c_attribute, base) {
+                return st.has_c_attribute[base]
+            }
+            return false
+        }
+        // gcc の gnu11 では、名前空間なしの __has_cpp_attribute は
+        // C++ 標準属性に加えて GNU 属性も真になる。
+        if has(st.has_cpp_attribute, base) {
+            return st.has_cpp_attribute[base]
+        }
+        if has(st.has_attribute, base) {
+            return st.has_attribute[base]
+        }
+        return false
+    }
+    table: map[str, bool] = {}
+    if op == "__has_builtin" {
+        table = st.has_builtin
+    } else if op == "__has_feature" {
+        table = st.has_feature
+    } else if op == "__has_extension" {
+        table = st.has_extension
+    }
+    if has(table, name) {
+        return table[name]
+    }
+    return false
+}
+
+cpp_has_include_base(st: CppState, arg: str) bool {
+    quoted = false
+    name = arg
+    if len(arg) >= 2 and char_at(arg, 0) == "\"" {
+        quoted = true
+        name = substr(arg, 1, len(arg) - 2)
+    } else if len(arg) >= 2 and char_at(arg, 0) == "<" {
+        name = substr(arg, 1, len(arg) - 2)
+    }
+    if quoted {
+        dir = path_dirname(st.phys_file)
+        if dir == "" {
+            dir = "."
+        }
+        if file_exists(path_join(dir, name)) {
+            return true
+        }
+    }
+    for d in st.dirs {
+        if file_exists(path_join(d, name)) {
+            return true
+        }
+    }
+    return false
+}
+
+cpp_has_include(st: CppState, arg: str) bool {
+    return cpp_has_include_base(st, arg)
+}
+
+cpp_has_include_expand(st: CppState, arg: str) bool {
+    // 別名・マクロ引数・#if の中の直接形も、すべて同じ検索パスを使う。
+    return cpp_has_include_base(st, arg)
+}
+
+cpp_has_include_next(st: CppState, arg: str) bool {
+    name = arg
+    if len(arg) >= 2 and char_at(arg, 0) == "\"" {
+        name = substr(arg, 1, len(arg) - 2)
+    } else if len(arg) >= 2 and char_at(arg, 0) == "<" {
+        name = substr(arg, 1, len(arg) - 2)
+    }
+    i = st.cur_next
+    while i < len(st.dirs) {
+        if file_exists(path_join(st.dirs[i], name)) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+cpp_has_arg_text(st: CppState, argtoks: [CppTok]) str {
+    // 直接書かれたヘッダ名 `<...>` / "..." は、その中をマクロ展開しない。
+    // マクロ経由のヘッダ名は、gcc と同じく展開してから調べる。
+    arg = ""
+    if len(argtoks) > 0 {
+        first = argtoks[0].text
+        direct = first == "<"
+        if len(first) >= 2 and char_at(first, 0) == "\"" and char_at(first, len(first) - 1) == "\"" {
+            direct = true
+        }
+        if direct {
+            arg = cpp_concat_tokens(argtoks)
+        } else {
+            exp = cpp_expand_toks(st, argtoks, {})
+            arg = cpp_concat_tokens(exp)
+        }
+    }
+    return arg
+}
+
+cpp_has_base_name(arg: str) str {
+    name = arg
+    sep = -1
+    i = 0
+    while i + 1 < len(name) {
+        if char_at(name, i) == ":" and char_at(name, i + 1) == ":" {
+            sep = i
+        }
+        i = i + 1
+    }
+    if sep >= 0 {
+        name = substr(name, sep + 2, len(name) - sep - 2)
+    }
+    return cpp_attr_strip(name)
+}
+
+cpp_eval_has_op(st: CppState, op: str, argtoks: [CppTok]) bool {
+    arg = cpp_has_arg_text(st, argtoks)
+    if op == "__has_include" {
+        return cpp_has_include(st, arg)
+    }
+    if op == "__has_include_next" {
+        return cpp_has_include_next(st, arg)
+    }
+    return cpp_has_table_value(st, op, arg)
+}
+
+cpp_eval_has_op_expand(st: CppState, op: str, argtoks: [CppTok]) bool {
+    return cpp_eval_has_op(st, op, argtoks)
+}
+
+// ---- 定数式 ----
+
+cpp_ucmp_lt(a: int, b: int) bool {
+    sign = 0 - 9223372036854775807 - 1
+    return (a ^ sign) < (b ^ sign)
+}
+
+cpp_ucmp_le(a: int, b: int) bool {
+    if a == b {
+        return true
+    }
+    return cpp_ucmp_lt(a, b)
+}
+
+cpp_norm(v: int, w: int, u: bool) int {
+    if w == 32 {
+        x = v & 4294967295
+        if not u and (x & 2147483648) != 0 {
+            x = x | (0 - 4294967296)
+        }
+        return x
+    }
+    return v
+}
+
+cpp_convert(x: CppVal, w: int, u: bool) CppVal {
+    v = x.v
+    if w == 32 {
+        v = cpp_norm(v, 32, u)
+    }
+    return CppVal { v: v, w: w, u: u }
+}
+
+cpp_common(a: CppVal, b: CppVal) CppVal {
+    w = a.w
+    if b.w > w {
+        w = b.w
+    }
+    u = false
+    if w == 64 {
+        if a.w == 64 and b.w == 64 {
+            u = a.u or b.u
+        } else if a.w == 64 {
+            u = a.u
+        } else {
+            u = b.u
+        }
+    } else {
+        u = a.u or b.u
+    }
+    left = cpp_convert(a, w, u)
+    right = cpp_convert(b, w, u)
+    return CppVal { v: left.v, w: right.w, u: right.u }
+}
+
+// 値を計算しない側でも、演算子の結果の型だけは gcc と同じ規則で決める。
+// 除算・剰余を呼ばないので、0 除算をエラーにしない。
+cpp_type_arith(a: CppVal, b: CppVal) CppVal {
+    c = cpp_common(a, b)
+    return CppVal { v: 0, w: c.w, u: c.u }
+}
+
+cpp_type_same(v: CppVal) CppVal {
+    return CppVal { v: 0, w: v.w, u: v.u }
+}
+
+cpp_type_bool() CppVal {
+    return CppVal { v: 0, w: 64, u: false }
+}
+
+cpp_arith(a: CppVal, b: CppVal, op: str) CppVal {
+    c = cpp_common(a, b)
+    x = cpp_convert(a, c.w, c.u)
+    y = cpp_convert(b, c.w, c.u)
+    v = 0
+    if op == "+" {
+        v = x.v + y.v
+    } else if op == "-" {
+        v = x.v - y.v
+    } else if op == "*" {
+        v = x.v * y.v
+    } else if op == "/" {
+        if y.v == 0 {
+            eprint("kaze-cpp: division by zero in #if")
+            exit(1)
+        }
+        if c.u {
+            if c.w == 64 {
+                v = cpp_udiv(x.v, y.v)
+            } else {
+                v = x.v / y.v
+            }
+        } else if y.v == -1 and x.v == (0 - 9223372036854775807 - 1) {
+            v = x.v
+        } else {
+            v = x.v / y.v
+        }
+    } else if op == "%" {
+        if y.v == 0 {
+            eprint("kaze-cpp: division by zero in #if")
+            exit(1)
+        }
+        if c.u {
+            if c.w == 64 {
+                v = cpp_umod(x.v, y.v)
+            } else {
+                v = x.v % y.v
+            }
+        } else if y.v == -1 {
+            v = 0
+        } else {
+            v = x.v % y.v
+        }
+    } else if op == "&" {
+        v = x.v & y.v
+    } else if op == "|" {
+        v = x.v | y.v
+    } else if op == "^" {
+        v = x.v ^ y.v
+    }
+    return CppVal { v: cpp_norm(v, c.w, c.u), w: c.w, u: c.u }
+}
+
+cpp_udiv(a: int, b: int) int {
+    if b == 0 {
+        return 0
+    }
+    if a >= 0 and b > 0 {
+        return a / b
+    }
+    q = 0
+    r = 0
+    i = 63
+    while i >= 0 {
+        bit = (a >> i) & 1
+        r = (r << 1) | bit
+        if cpp_ucmp_le(b, r) {
+            r = r - b
+            q = q | (1 << i)
+        }
+        i = i - 1
+    }
+    return q
+}
+
+cpp_umod(a: int, b: int) int {
+    if b == 0 {
+        return 0
+    }
+    if a >= 0 and b > 0 {
+        return a % b
+    }
+    q = cpp_udiv(a, b)
+    return a - q * b
+}
+
+cpp_shift_left(a: CppVal, b: CppVal) CppVal {
+    if b.v < 0 {
+        return a
+    }
+    if b.v >= a.w {
+        return CppVal { v: 0, w: a.w, u: a.u }
+    }
+    v = a.v << b.v
+    return CppVal { v: cpp_norm(v, a.w, a.u), w: a.w, u: a.u }
+}
+
+cpp_shift_right(a: CppVal, b: CppVal) CppVal {
+    if b.v < 0 {
+        return a
+    }
+    n = b.v
+    if n >= a.w {
+        return CppVal { v: 0, w: a.w, u: a.u }
+    }
+    if not a.u {
+        v = a.v >> n
+        return CppVal { v: cpp_norm(v, a.w, a.u), w: a.w, u: a.u }
+    }
+    if a.w == 32 {
+        v = (a.v & 4294967295) >> n
+        return CppVal { v: cpp_norm(v, 32, true), w: 32, u: true }
+    }
+    if n == 0 {
+        return a
+    }
+    if n >= 64 {
+        return CppVal { v: 0, w: 64, u: true }
+    }
+    mask = (1 << (64 - n)) - 1
+    v = (a.v >> n) & mask
+    return CppVal { v: v, w: 64, u: true }
+}
+
+cpp_compare(a: CppVal, b: CppVal, op: str) CppVal {
+    c = cpp_common(a, b)
+    x = cpp_convert(a, c.w, c.u)
+    y = cpp_convert(b, c.w, c.u)
+    result = false
+    if op == "==" {
+        result = x.v == y.v
+    } else if op == "!=" {
+        result = x.v != y.v
+    } else if op == "<" {
+        if c.u {
+            result = cpp_ucmp_lt(x.v, y.v)
+        } else {
+            result = x.v < y.v
+        }
+    } else if op == "<=" {
+        if c.u {
+            result = cpp_ucmp_le(x.v, y.v)
+        } else {
+            result = x.v <= y.v
+        }
+    } else if op == ">" {
+        if c.u {
+            result = cpp_ucmp_lt(y.v, x.v)
+        } else {
+            result = x.v > y.v
+        }
+    } else if op == ">=" {
+        if c.u {
+            result = cpp_ucmp_le(y.v, x.v)
+        } else {
+            result = x.v >= y.v
+        }
+    }
+    if result {
+        return CppVal { v: 1, w: 64, u: false }
+    }
+    return CppVal { v: 0, w: 64, u: false }
+}
+
+cpp_logical(a: CppVal, b: CppVal, op: str) CppVal {
+    left = a.v != 0
+    right = b.v != 0
+    result = false
+    if op == "&&" {
+        result = left and right
+    } else {
+        result = left or right
+    }
+    if result {
+        return CppVal { v: 1, w: 64, u: false }
+    }
+    return CppVal { v: 0, w: 64, u: false }
+}
+
+cpp_bool_val(v: bool) CppVal {
+    if v {
+        return CppVal { v: 1, w: 64, u: false }
+    }
+    return CppVal { v: 0, w: 64, u: false }
+}
+
+cpp_parse_number(text: str) CppVal {
+    end = len(text)
+    uflag = false
+    lcount = 0
+    while end > 0 {
+        ch = char_at(text, end - 1)
+        if ch == "u" or ch == "U" {
+            uflag = true
+            end = end - 1
+        } else if ch == "l" or ch == "L" {
+            lcount = lcount + 1
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    digits = substr(text, 0, end)
+    base = 10
+    start = 0
+    if len(digits) > 1 and char_at(digits, 0) == "0" {
+        c1 = char_at(digits, 1)
+        if c1 == "x" or c1 == "X" {
+            base = 16
+            start = 2
+        } else if c1 == "b" or c1 == "B" {
+            base = 2
+            start = 2
+        } else {
+            base = 8
+            start = 1
+        }
+    }
+    v = 0
+    i = start
+    while i < len(digits) {
+        d = cpp_digit_value(char_at(digits, i))
+        if d >= 0 {
+            v = v * base + d
+        }
+        i = i + 1
+    }
+    // C の #if は intmax_t / uintmax_t (この環境では 64 ビット) で評価される。
+    w = 64
+    u = false
+    if uflag {
+        u = true
+    } else if not cpp_ucmp_le(v, 9223372036854775807) {
+        u = true
+    }
+    return cpp_convert(CppVal { v: v, w: 64, u: false }, w, u)
+}
+
+cpp_ord(ch: str) int {
+    sets = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    i = 0
+    while i < 10 {
+        if char_at(sets, i) == ch {
+            return 48 + i
+        }
+        i = i + 1
+    }
+    i = 10
+    while i < 36 {
+        if char_at(sets, i) == ch {
+            return 65 + (i - 10)
+        }
+        i = i + 1
+    }
+    i = 36
+    while i < 62 {
+        if char_at(sets, i) == ch {
+            return 97 + (i - 36)
+        }
+        i = i + 1
+    }
+    if ch == " " {
+        return 32
+    }
+    if ch == "!" {
+        return 33
+    }
+    if ch == "\"" {
+        return 34
+    }
+    if ch == "#" {
+        return 35
+    }
+    if ch == "$" {
+        return 36
+    }
+    if ch == "%" {
+        return 37
+    }
+    if ch == "&" {
+        return 38
+    }
+    if ch == "'" {
+        return 39
+    }
+    if ch == "(" {
+        return 40
+    }
+    if ch == ")" {
+        return 41
+    }
+    if ch == "*" {
+        return 42
+    }
+    if ch == "+" {
+        return 43
+    }
+    if ch == "," {
+        return 44
+    }
+    if ch == "-" {
+        return 45
+    }
+    if ch == "." {
+        return 46
+    }
+    if ch == "/" {
+        return 47
+    }
+    if ch == ":" {
+        return 58
+    }
+    if ch == ";" {
+        return 59
+    }
+    if ch == "<" {
+        return 60
+    }
+    if ch == "=" {
+        return 61
+    }
+    if ch == ">" {
+        return 62
+    }
+    if ch == "?" {
+        return 63
+    }
+    if ch == "@" {
+        return 64
+    }
+    if ch == "[" {
+        return 91
+    }
+    if ch == "\\" {
+        return 92
+    }
+    if ch == "]" {
+        return 93
+    }
+    if ch == "^" {
+        return 94
+    }
+    if ch == "_" {
+        return 95
+    }
+    if ch == "`" {
+        return 96
+    }
+    if ch == "{" {
+        return 123
+    }
+    if ch == "|" {
+        return 124
+    }
+    if ch == "}" {
+        return 125
+    }
+    if ch == "~" {
+        return 126
+    }
+    return 0
+}
+
+cpp_char_escape(content: str, i: int) CppCharVal {
+    ch = char_at(content, i)
+    if ch != "\\" {
+        return CppCharVal { v: cpp_ord(ch), next: i + 1 }
+    }
+    if i + 1 >= len(content) {
+        return CppCharVal { v: 92, next: i + 1 }
+    }
+    e = char_at(content, i + 1)
+    if e == "x" {
+        j = i + 2
+        v = 0
+        seen = false
+        while j < len(content) and cpp_char_set_hex(char_at(content, j)) {
+            v = v * 16 + cpp_digit_value(char_at(content, j))
+            j = j + 1
+            seen = true
+        }
+        if not seen {
+            return CppCharVal { v: 0, next: i + 2 }
+        }
+        return CppCharVal { v: v, next: j }
+    }
+    if contains("01234567", e) {
+        j = i + 1
+        v = 0
+        n = 0
+        while j < len(content) and n < 3 and contains("01234567", char_at(content, j)) {
+            v = v * 8 + cpp_digit_value(char_at(content, j))
+            j = j + 1
+            n = n + 1
+        }
+        return CppCharVal { v: v, next: j }
+    }
+    if e == "n" {
+        return CppCharVal { v: 10, next: i + 2 }
+    } else if e == "t" {
+        return CppCharVal { v: 9, next: i + 2 }
+    } else if e == "r" {
+        return CppCharVal { v: 13, next: i + 2 }
+    } else if e == "a" {
+        return CppCharVal { v: 7, next: i + 2 }
+    } else if e == "b" {
+        return CppCharVal { v: 8, next: i + 2 }
+    } else if e == "f" {
+        return CppCharVal { v: 12, next: i + 2 }
+    } else if e == "v" {
+        return CppCharVal { v: 11, next: i + 2 }
+    } else if e == "e" {
+        return CppCharVal { v: 27, next: i + 2 }
+    }
+    return CppCharVal { v: cpp_ord(e), next: i + 2 }
+}
+
+cpp_parse_char(text: str) CppVal {
+    q = -1
+    i = 0
+    while i < len(text) {
+        if char_at(text, i) == "'" {
+            q = i
+            break
+        }
+        i = i + 1
+    }
+    if q < 0 {
+        return CppVal { v: 0, w: 64, u: false }
+    }
+    prefix = ""
+    if q > 0 {
+        prefix = substr(text, 0, q)
+    }
+    close = -1
+    j = q + 1
+    while j < len(text) {
+        if char_at(text, j) == "\\" {
+            j = j + 2
+            continue
+        }
+        if char_at(text, j) == "'" {
+            close = j
+            break
+        }
+        j = j + 1
+    }
+    if close < 0 {
+        return CppVal { v: 0, w: 64, u: false }
+    }
+    content = substr(text, q + 1, close - q - 1)
+    if len(content) == 0 {
+        return CppVal { v: 0, w: 64, u: false }
+    }
+    units: [int] = []
+    k = 0
+    while k < len(content) {
+        r = cpp_char_escape(content, k)
+        push(units, r.v)
+        k = r.next
+    }
+    if len(units) == 0 {
+        return CppVal { v: 0, w: 64, u: false }
+    }
+    v = 0
+    if len(units) == 1 {
+        u = units[0]
+        if prefix == "L" {
+            v = cpp_norm(u, 32, false)
+        } else if prefix == "u" {
+            v = u & 65535
+        } else if prefix == "U" {
+            v = u & 4294967295
+        } else if prefix == "u8" {
+            v = u & 255
+        } else if u >= 128 {
+            // 通常の文字定数は char（この環境では符号付き）の値になる。
+            v = u - 256
+        } else {
+            v = u
+        }
+    } else {
+        // 複数文字は各バイトを上位から並べる（gcc と同じ）。
+        for u in units {
+            v = (v << 8) | (u & 255)
+        }
+        if prefix == "L" {
+            v = cpp_norm(v, 32, false)
+        } else if prefix == "u" {
+            v = v & 65535
+        } else if prefix == "U" {
+            v = v & 4294967295
+        } else if prefix == "" or prefix == "u8" {
+            // 接頭辞の無い複数文字の文字定数は 32 ビットの int。
+            v = cpp_norm(v, 32, false)
+        } else {
+            v = cpp_norm(v, 32, false)
+        }
+    }
+    return CppVal { v: v, w: 64, u: false }
+}
+
+cpp_is_number_token(text: str) bool {
+    if len(text) == 0 {
+        return false
+    }
+    ch = char_at(text, 0)
+    if cpp_char_set_digit(ch) {
+        return true
+    }
+    if ch == "." and len(text) > 1 and cpp_char_set_digit(char_at(text, 1)) {
+        return true
+    }
+    return false
+}
+
+cpp_is_char_token(text: str) bool {
+    i = 0
+    while i < len(text) {
+        if char_at(text, i) == "'" {
+            return true
+        }
+        if char_at(text, i) == "\"" {
+            return false
+        }
+        i = i + 1
+    }
+    return false
+}
+
+cpp_expr_error(msg: str) {
+    eprint("kaze-cpp: " + msg + " in #if expression")
+    exit(1)
+}
+
+cpp_peek(e: CppExpr) str {
+    if e.pos >= len(e.toks) {
+        return ""
+    }
+    return e.toks[e.pos]
+}
+
+cpp_next(e: CppExpr) str {
+    if e.pos >= len(e.toks) {
+        return ""
+    }
+    text = e.toks[e.pos]
+    e.pos = e.pos + 1
+    return text
+}
+
+cpp_parse_primary(e: CppExpr) CppVal {
+    t = cpp_peek(e)
+    if t == "(" {
+        cpp_next(e)
+        v = cpp_parse_comma(e)
+        if cpp_peek(e) != ")" {
+            cpp_expr_error("missing ')'")
+        }
+        cpp_next(e)
+        return v
+    }
+    if cpp_is_number_token(t) {
+        cpp_next(e)
+        return cpp_parse_number(t)
+    }
+    if cpp_is_char_token(t) {
+        cpp_next(e)
+        return cpp_parse_char(t)
+    }
+    if t == "" {
+        cpp_expr_error("unexpected end")
+    }
+    cpp_expr_error("unexpected token '" + t + "'")
+    return CppVal { v: 0, w: 64, u: false }
+}
+
+cpp_parse_unary(e: CppExpr) CppVal {
+    t = cpp_peek(e)
+    if t == "+" {
+        cpp_next(e)
+        v = cpp_parse_unary(e)
+        return v
+    }
+    if t == "-" {
+        cpp_next(e)
+        v = cpp_parse_unary(e)
+        return CppVal { v: cpp_norm(0 - v.v, v.w, v.u), w: v.w, u: v.u }
+    }
+    if t == "!" {
+        cpp_next(e)
+        v = cpp_parse_unary(e)
+        return cpp_bool_val(v.v == 0)
+    }
+    if t == "~" {
+        cpp_next(e)
+        v = cpp_parse_unary(e)
+        return CppVal { v: cpp_norm((0 - 1) - v.v, v.w, v.u), w: v.w, u: v.u }
+    }
+    return cpp_parse_primary(e)
+}
+
+cpp_parse_mul(e: CppExpr) CppVal {
+    v = cpp_parse_unary(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "*" or op == "/" or op == "%" {
+            cpp_next(e)
+            r = cpp_parse_unary(e)
+            if e.eval {
+                v = cpp_arith(v, r, op)
+            } else {
+                v = cpp_type_arith(v, r)
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_add(e: CppExpr) CppVal {
+    v = cpp_parse_mul(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "+" or op == "-" {
+            cpp_next(e)
+            r = cpp_parse_mul(e)
+            if e.eval {
+                v = cpp_arith(v, r, op)
+            } else {
+                v = cpp_type_arith(v, r)
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_shift(e: CppExpr) CppVal {
+    v = cpp_parse_add(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "<<" or op == ">>" {
+            cpp_next(e)
+            r = cpp_parse_add(e)
+            if e.eval {
+                if op == "<<" {
+                    v = cpp_shift_left(v, r)
+                } else {
+                    v = cpp_shift_right(v, r)
+                }
+            } else {
+                v = cpp_type_same(v)
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_rel(e: CppExpr) CppVal {
+    v = cpp_parse_shift(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "<" or op == "<=" or op == ">" or op == ">=" {
+            cpp_next(e)
+            r = cpp_parse_shift(e)
+            if e.eval {
+                v = cpp_compare(v, r, op)
+            } else {
+                v = cpp_type_bool()
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_eq(e: CppExpr) CppVal {
+    v = cpp_parse_rel(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "==" or op == "!=" {
+            cpp_next(e)
+            r = cpp_parse_rel(e)
+            if e.eval {
+                v = cpp_compare(v, r, op)
+            } else {
+                v = cpp_type_bool()
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_band(e: CppExpr) CppVal {
+    v = cpp_parse_eq(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "&" {
+            cpp_next(e)
+            r = cpp_parse_eq(e)
+            if e.eval {
+                v = cpp_arith(v, r, op)
+            } else {
+                v = cpp_type_arith(v, r)
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_bxor(e: CppExpr) CppVal {
+    v = cpp_parse_band(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "^" {
+            cpp_next(e)
+            r = cpp_parse_band(e)
+            if e.eval {
+                v = cpp_arith(v, r, op)
+            } else {
+                v = cpp_type_arith(v, r)
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_bor(e: CppExpr) CppVal {
+    v = cpp_parse_bxor(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "|" {
+            cpp_next(e)
+            r = cpp_parse_bxor(e)
+            if e.eval {
+                v = cpp_arith(v, r, op)
+            } else {
+                v = cpp_type_arith(v, r)
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_land(e: CppExpr) CppVal {
+    v = cpp_parse_bor(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "&&" {
+            cpp_next(e)
+            saved = e.eval
+            if saved and v.v == 0 {
+                // 左辺が偽なら右辺は評価しない（gcc の短絡と同じ）。
+                // トークンは読み飛ばすが、除算などの副作用は起こさない。
+                e.eval = false
+                cpp_parse_bor(e)
+                e.eval = saved
+                v = cpp_bool_val(false)
+            } else {
+                r = cpp_parse_bor(e)
+                if saved {
+                    v = cpp_logical(v, r, op)
+                } else {
+                    v = cpp_type_bool()
+                }
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_lor(e: CppExpr) CppVal {
+    v = cpp_parse_land(e)
+    while true {
+        op = cpp_peek(e)
+        if op == "||" {
+            cpp_next(e)
+            saved = e.eval
+            if saved and v.v != 0 {
+                // 左辺が真なら右辺は評価しない（gcc の短絡と同じ）。
+                e.eval = false
+                cpp_parse_land(e)
+                e.eval = saved
+                v = cpp_bool_val(true)
+            } else {
+                r = cpp_parse_land(e)
+                if saved {
+                    v = cpp_logical(v, r, op)
+                } else {
+                    v = cpp_type_bool()
+                }
+            }
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+cpp_parse_cond(e: CppExpr) CppVal {
+    cond = cpp_parse_lor(e)
+    if cpp_peek(e) == "?" {
+        cpp_next(e)
+        saved = e.eval
+        if not saved {
+            a = cpp_parse_comma(e)
+            if cpp_peek(e) != ":" {
+                cpp_expr_error("missing ':'")
+            }
+            cpp_next(e)
+            b = cpp_parse_cond(e)
+            c = cpp_common(a, b)
+            return cpp_type_same(c)
+        }
+        if cond.v != 0 {
+            a = cpp_parse_comma(e)
+            if cpp_peek(e) != ":" {
+                cpp_expr_error("missing ':'")
+            }
+            cpp_next(e)
+            // 選ばれなかった側はトークンを読み飛ばすだけにする。
+            e.eval = false
+            b = cpp_parse_cond(e)
+            e.eval = saved
+            // 結果の型は両方の枝に通常の算術型変換をした共通型になる。
+            c = cpp_common(a, b)
+            return cpp_convert(a, c.w, c.u)
+        }
+        e.eval = false
+        b = cpp_parse_comma(e)
+        e.eval = saved
+        if cpp_peek(e) != ":" {
+            cpp_expr_error("missing ':'")
+        }
+        cpp_next(e)
+        c = cpp_parse_cond(e)
+        t = cpp_common(b, c)
+        return cpp_convert(c, t.w, t.u)
+    }
+    return cond
+}
+
+cpp_parse_comma(e: CppExpr) CppVal {
+    v = cpp_parse_cond(e)
+    while cpp_peek(e) == "," {
+        cpp_next(e)
+        r = cpp_parse_cond(e)
+        if e.eval {
+            v = r
+        } else {
+            v = cpp_type_same(r)
+        }
+    }
+    return v
+}
+
+cpp_parse_expr_tokens(toks: [str]) CppVal {
+    e = CppExpr { toks: toks, pos: 0, eval: true }
+    v = cpp_parse_comma(e)
+    if e.pos < len(e.toks) {
+        cpp_expr_error("unexpected token '" + e.toks[e.pos] + "'")
+    }
+    return v
+}
+
+// ---- #if 評価 ----
+
+cpp_eval_if_toks(st: CppState, toks: [CppTok], start: int, fname: str) bool {
+    pre: [CppTok] = []
+    i = 0
+    while i < start {
+        i = i + 1
+    }
+    while i < len(toks) {
+        t = toks[i]
+        // GCC の `#if #名前(値)` と `#if #名前`（廃止された #assert の参照）。
+        if cpp_is_hash(t.text) and i + 1 < len(toks) and cpp_is_ident_text(toks[i + 1].text) {
+            name = toks[i + 1].text
+            found = false
+            if i + 2 < len(toks) and toks[i + 2].text == "(" {
+                close = cpp_match_paren(toks, i + 2)
+                value = cpp_assert_value(toks, i + 3, close)
+                key = cpp_assert_key(name, value)
+                found = has(st.asserts, key) and st.asserts[key]
+                i = close + 1
+            } else {
+                found = cpp_assert_any(st, name)
+                i = i + 2
+            }
+            if found {
+                push(pre, CppTok { text: "1", line: t.line, space: t.space, hide: t.hide })
+            } else {
+                push(pre, CppTok { text: "0", line: t.line, space: t.space, hide: t.hide })
+            }
+            continue
+        }
+        if t.text == "defined" {
+            name = ""
+            if i + 1 < len(toks) and toks[i + 1].text == "(" {
+                if i + 2 < len(toks) {
+                    name = toks[i + 2].text
+                }
+                i = i + 4
+            } else if i + 1 < len(toks) {
+                name = toks[i + 1].text
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            if cpp_is_defined(st, name) {
+                push(pre, CppTok { text: "1", line: t.line, space: t.space, hide: t.hide })
+            } else {
+                push(pre, CppTok { text: "0", line: t.line, space: t.space, hide: t.hide })
+            }
+            continue
+        }
+        if cpp_is_has_op(t.text) and i + 1 < len(toks) and toks[i + 1].text == "(" {
+            j = i + 2
+            depth = 0
+            argtoks: [CppTok] = []
+            while j < len(toks) {
+                if toks[j].text == "(" {
+                    depth = depth + 1
+                    push(argtoks, toks[j])
+                } else if toks[j].text == ")" {
+                    if depth == 0 {
+                        break
+                    }
+                    depth = depth - 1
+                    push(argtoks, toks[j])
+                } else {
+                    push(argtoks, toks[j])
+                }
+                j = j + 1
+            }
+            val = cpp_eval_has_num(st, t.text, argtoks)
+            push(pre, CppTok { text: to_str(val), line: t.line, space: t.space, hide: t.hide })
+            i = j + 1
+            continue
+        }
+        push(pre, t)
+        i = i + 1
+    }
+    saved_mode = st.if_mode
+    st.if_mode = true
+    expanded = cpp_expand_toks(st, pre, {})
+    st.if_mode = saved_mode
+    texts: [str] = []
+    for t in expanded {
+        if cpp_is_ident_text(t.text) {
+            push(texts, "0")
+        } else {
+            push(texts, t.text)
+        }
+    }
+    v = cpp_parse_expr_tokens(texts)
+    return v.v != 0
+}
+
+cpp_eval_if(st: CppState, toks: [str], fname: str) bool {
+    ct: [CppTok] = []
+    for text in toks {
+        push(ct, CppTok { text: text, line: st.cur_line, space: false, hide: "" })
+    }
+    st.cur_file = fname
+    return cpp_eval_if_toks(st, ct, 0, fname)
+}
+
+// ---- 条件分岐 ----
+
+cpp_active(conds: [CppCond]) bool {
+    if len(conds) == 0 {
+        return true
+    }
+    return conds[len(conds) - 1].active
+}
+
+cpp_push_cond(conds: [CppCond], cond: bool) {
+    parent = cpp_active(conds)
+    active = parent and cond
+    push(conds, CppCond { parent: parent, active: active, taken: active, else_seen: false })
+}
+
+cpp_set_elif(conds: [CppCond], cond: bool) {
+    if len(conds) == 0 {
+        return
+    }
+    c = conds[len(conds) - 1]
+    if not c.parent {
+        c.active = false
+    } else if c.taken {
+        c.active = false
+    } else {
+        c.active = cond
+        if cond {
+            c.taken = true
+        }
+    }
+}
+
+cpp_set_else(conds: [CppCond]) {
+    if len(conds) == 0 {
+        return
+    }
+    c = conds[len(conds) - 1]
+    if not c.parent {
+        c.active = false
+    } else if c.taken {
+        c.active = false
+    } else {
+        c.active = true
+        c.taken = true
+    }
+    c.else_seen = true
+}
+
+// ---- #include ----
+
+cpp_parse_include(toks: [CppTok], start: int) CppInc {
+    if start >= len(toks) {
+        return CppInc { target: "", quoted: false }
+    }
+    first = toks[start].text
+    if first == "<" {
+        name = ""
+        i = start + 1
+        while i < len(toks) {
+            if toks[i].text == ">" {
+                break
+            }
+            name = name + toks[i].text
+            i = i + 1
+        }
+        return CppInc { target: name, quoted: false }
+    }
+    if len(first) >= 2 and char_at(first, 0) == "\"" and char_at(first, len(first) - 1) == "\"" {
+        return CppInc { target: substr(first, 1, len(first) - 2), quoted: true }
+    }
+    name = ""
+    i = start
+    while i < len(toks) {
+        name = name + toks[i].text
+        i = i + 1
+    }
+    return CppInc { target: name, quoted: false }
+}
+
+cpp_parse_include_arg(st: CppState, toks: [CppTok], start: int) CppInc {
+    if start < len(toks) {
+        first = toks[start].text
+        direct = first == "<"
+        if len(first) >= 2 and char_at(first, 0) == "\"" and char_at(first, len(first) - 1) == "\"" {
+            direct = true
+        }
+        if direct {
+            return cpp_parse_include(toks, start)
+        }
+    }
+    // `#include HDR` のようにマクロで書かれた対象を展開する（gcc と同じ）。
+    rest: [CppTok] = []
+    i = start
+    while i < len(toks) {
+        push(rest, toks[i])
+        i = i + 1
+    }
+    expanded = cpp_expand_toks(st, rest, {})
+    return cpp_parse_include(expanded, 0)
+}
+
+cpp_include(st: CppState, target: str, quoted: bool, current_dir: str, start_index: int, allow_current: bool) {
+    found = ""
+    found_index = 0
+    via_current = false
+    if quoted and allow_current and start_index == 0 {
+        // 入力が basename（例: `t.c`）のとき path_dirname は "" を返す。
+        // path_join("", target) は target 自身になるので、そのままカレント
+        // ディレクトリのファイルとして探せる（gcc の __FILE__ 表記とも一致）。
+        cand = path_join(current_dir, target)
+        if file_exists(cand) {
+            found = cand
+            via_current = true
+        }
+    }
+    if found == "" {
+        i = start_index
+        while i < len(st.dirs) {
+            cand = path_join(st.dirs[i], target)
+            if file_exists(cand) {
+                found = cand
+                found_index = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    if found == "" {
+        eprint("kaze-cpp: cannot find include '" + target + "'")
+        exit(1)
+    }
+    norm = path_normalize(found)
+    if has(st.once, norm) and st.once[norm] {
+        return
+    }
+    st.included[norm] = true
+    child_next = found_index + 1
+    if via_current {
+        child_next = 0
+    }
+    cpp_process_file(st, found, found, child_next)
+}
+
+// `#import` は同じファイルを 1 度だけ読む。
+cpp_import(st: CppState, target: str, quoted: bool, current_dir: str, start_index: int, allow_current: bool) {
+    found = ""
+    found_index = 0
+    via_current = false
+    if quoted and allow_current and start_index == 0 {
+        cand = path_join(current_dir, target)
+        if file_exists(cand) {
+            found = cand
+            via_current = true
+        }
+    }
+    if found == "" {
+        i = start_index
+        while i < len(st.dirs) {
+            cand = path_join(st.dirs[i], target)
+            if file_exists(cand) {
+                found = cand
+                found_index = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    if found == "" {
+        eprint("kaze-cpp: cannot find include '" + target + "'")
+        exit(1)
+    }
+    norm = path_normalize(found)
+    if has(st.once, norm) and st.once[norm] {
+        return
+    }
+    // #import したファイルは、後からの #include でも読まない（gcc と同じ）。
+    // すでに #include で読んでいても、この時点で「一度だけ」の印を付ける。
+    st.once[norm] = true
+    if has(st.included, norm) and st.included[norm] {
+        return
+    }
+    st.included[norm] = true
+    child_next = found_index + 1
+    if via_current {
+        child_next = 0
+    }
+    cpp_process_file(st, found, found, child_next)
+}
+
+// ---- 指令 ----
+
+cpp_directive_name(toks: [CppTok]) str {
+    if len(toks) < 2 {
+        return ""
+    }
+    return toks[1].text
+}
+
+cpp_pragma_macro_name(toks: [CppTok], start: int) str {
+    i = start
+    while i < len(toks) {
+        t = toks[i].text
+        if len(t) >= 2 and char_at(t, 0) == "\"" and char_at(t, len(t) - 1) == "\"" {
+            return substr(t, 1, len(t) - 2)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// #line と GNU 行番号指定の番号は 10 進で読む（010 は 10）。
+cpp_line_number(text: str) int {
+    if len(text) == 0 {
+        return -1
+    }
+    v = 0
+    i = 0
+    while i < len(text) {
+        ch = char_at(text, i)
+        if not cpp_char_set_digit(ch) {
+            return -1
+        }
+        v = v * 10 + cpp_digit_value(ch)
+        i = i + 1
+    }
+    return v
+}
+
+// `#line 番号 "名前"` と GNU の `# 番号 "名前"` を反映する。
+cpp_apply_line_directive(st: CppState, toks: [CppTok], start: int, phys_line: int) {
+    rest: [CppTok] = []
+    i = start
+    while i < len(toks) {
+        push(rest, toks[i])
+        i = i + 1
+    }
+    expanded = cpp_expand_toks(st, rest, {})
+    if len(expanded) == 0 {
+        eprint("kaze-cpp: invalid #line directive")
+        exit(1)
+    }
+    num = cpp_line_number(expanded[0].text)
+    if num < 0 {
+        eprint("kaze-cpp: invalid line number in #line directive: '" + expanded[0].text + "'")
+        exit(1)
+    }
+    st.cur_delta = num - (phys_line + 1)
+    if len(expanded) >= 2 {
+        f = expanded[1].text
+        if len(f) >= 2 and char_at(f, 0) == "\"" and char_at(f, len(f) - 1) == "\"" {
+            st.cur_file = substr(f, 1, len(f) - 2)
+        }
+    }
+}
+
+cpp_push_macro(st: CppState, name: str) {
+    saved = CppMacro { name: name, kind: "undefined", params: [], variadic: false, body: [], va_name: "" }
+    if cpp_macro_defined(st, name) {
+        saved = st.macros[name]
+    } else if not cpp_undef_active(st, name) and (cpp_is_has_op(name) or cpp_is_dynamic_defined(name)) {
+        // __has_* と __LINE__ などの組み込みマクロは st.macros に無いが定義済み。
+        saved = CppMacro { name: name, kind: "builtin", params: [], variadic: false, body: [], va_name: "" }
+    }
+    stack: [CppMacro] = []
+    if has(st.macro_stacks, name) {
+        stack = st.macro_stacks[name]
+    }
+    push(stack, saved)
+    st.macro_stacks[name] = stack
+}
+
+cpp_pop_macro(st: CppState, name: str) {
+    if not has(st.macro_stacks, name) {
+        return
+    }
+    stack = st.macro_stacks[name]
+    if len(stack) == 0 {
+        return
+    }
+    saved = pop(stack)
+    st.macro_stacks[name] = stack
+    if saved.kind == "undefined" {
+        st.undef[name] = true
+    } else if saved.kind == "builtin" {
+        st.undef[name] = false
+    } else {
+        st.macros[name] = saved
+        st.undef[name] = false
+    }
+}
+
+cpp_pragma(st: CppState, toks: [CppTok], path: str) str {
+    if len(toks) >= 3 and toks[2].text == "once" {
+        st.once[path_normalize(path)] = true
+        return ""
+    }
+    if len(toks) >= 4 and toks[2].text == "GCC" {
+        if toks[3].text == "error" {
+            msg = ""
+            i = 4
+            while i < len(toks) {
+                msg = msg + toks[i].text + " "
+                i = i + 1
+            }
+            eprint("kaze-cpp: error: " + trim(msg))
+            exit(1)
+        }
+        if toks[3].text == "warning" or toks[3].text == "dependency" {
+            return ""
+        }
+        if toks[3].text == "poison" {
+            i = 4
+            while i < len(toks) {
+                st.poison[toks[i].text] = true
+                i = i + 1
+            }
+            return ""
+        }
+    }
+    if len(toks) >= 4 and toks[2].text == "GCC" and toks[3].text == "system_header" {
+        return ""
+    }
+    if len(toks) >= 3 and toks[2].text == "push_macro" {
+        name = cpp_pragma_macro_name(toks, 3)
+        if name != "" {
+            cpp_push_macro(st, name)
+        }
+        return ""
+    }
+    if len(toks) >= 3 and toks[2].text == "pop_macro" {
+        name = cpp_pragma_macro_name(toks, 3)
+        if name != "" {
+            cpp_pop_macro(st, name)
+        }
+        return ""
+    }
+    parts: [str] = []
+    i = 0
+    while i < len(toks) {
+        if i == 0 {
+            // `%:pragma` も `#pragma` として出力する（gcc と同じ）。
+            push(parts, "#")
+        } else {
+            push(parts, toks[i].text)
+        }
+        i = i + 1
+    }
+    return cpp_join_lines(parts, " ")
+}
+
+cpp_handle_directive(st: CppState, ln: CppLine, path: str, display: str, next_index: int, conds: [CppCond]) {
+    toks = ln.toks
+    name = cpp_directive_name(toks)
+    if name == "" {
+        return
+    }
+    if name == "if" or name == "ifdef" or name == "ifndef" {
+        parent = cpp_active(conds)
+        cond = false
+        if name == "if" {
+            if parent {
+                cpp_poison_scan(st, toks, 2)
+                cond = cpp_eval_if_toks(st, toks, 2, display)
+            }
+        } else {
+            if parent {
+                if len(toks) < 3 {
+                    eprint("kaze-cpp: no macro name given in #" + name + " directive")
+                    exit(1)
+                }
+                cpp_poison_scan(st, toks, 2)
+                if name == "ifdef" {
+                    cond = cpp_is_defined(st, toks[2].text)
+                } else {
+                    cond = not cpp_is_defined(st, toks[2].text)
+                }
+            }
+        }
+        cpp_push_cond(conds, cond)
+        return
+    }
+    if name == "elif" {
+        if len(conds) == 0 {
+            eprint("kaze-cpp: '#elif' without '#if'")
+            exit(1)
+        }
+        c = conds[len(conds) - 1]
+        if c.else_seen {
+            eprint("kaze-cpp: '#elif' after '#else'")
+            exit(1)
+        }
+        if not c.parent or c.taken {
+            cpp_set_elif(conds, false)
+            return
+        }
+        cpp_poison_scan(st, toks, 2)
+        cond = cpp_eval_if_toks(st, toks, 2, display)
+        cpp_set_elif(conds, cond)
+        return
+    }
+    if name == "elifdef" or name == "elifndef" {
+        if len(conds) == 0 {
+            eprint("kaze-cpp: '#" + name + "' without '#if'")
+            exit(1)
+        }
+        c = conds[len(conds) - 1]
+        if c.else_seen {
+            eprint("kaze-cpp: '#" + name + "' after '#else'")
+            exit(1)
+        }
+        if not c.parent or c.taken {
+            cpp_set_elif(conds, false)
+            return
+        }
+        if len(toks) < 3 {
+            eprint("kaze-cpp: no macro name given in #" + name + " directive")
+            exit(1)
+        }
+        cpp_poison_scan(st, toks, 2)
+        cond = cpp_is_defined(st, toks[2].text)
+        if name == "elifndef" {
+            cond = not cond
+        }
+        cpp_set_elif(conds, cond)
+        return
+    }
+    if name == "else" {
+        if len(conds) == 0 {
+            eprint("kaze-cpp: '#else' without '#if'")
+            exit(1)
+        }
+        if conds[len(conds) - 1].else_seen {
+            eprint("kaze-cpp: '#else' after '#else'")
+            exit(1)
+        }
+        cpp_set_else(conds)
+        return
+    }
+    if name == "endif" {
+        if len(conds) == 0 {
+            eprint("kaze-cpp: '#endif' without '#if'")
+            exit(1)
+        }
+        pop(conds)
+        return
+    }
+    if not cpp_active(conds) {
+        return
+    }
+    // GNU の行番号指定 `# 33 "z.c"`（name が数値）。
+    if cpp_is_number_token(name) {
+        cpp_poison_scan(st, toks, 1)
+        cpp_apply_line_directive(st, toks, 1, ln.line)
+        return
+    }
+    if name == "line" {
+        cpp_poison_scan(st, toks, 2)
+        cpp_apply_line_directive(st, toks, 2, ln.line)
+    } else if name == "define" {
+        cpp_poison_scan(st, toks, 2)
+        cpp_parse_define_toks(st, toks, 2)
+    } else if name == "undef" {
+        if len(toks) >= 3 {
+            cpp_poison_scan(st, toks, 2)
+            st.undef[toks[2].text] = true
+        }
+    } else if name == "include" {
+        inc = cpp_parse_include_arg(st, toks, 2)
+        cpp_include(st, inc.target, inc.quoted, path_dirname(path), 0, true)
+    } else if name == "include_next" {
+        inc = cpp_parse_include_arg(st, toks, 2)
+        cpp_include(st, inc.target, inc.quoted, "", next_index, false)
+    } else if name == "import" {
+        inc = cpp_parse_include_arg(st, toks, 2)
+        cpp_import(st, inc.target, inc.quoted, path_dirname(path), 0, true)
+    } else if name == "assert" {
+        cpp_poison_scan(st, toks, 2)
+        cpp_assert_add(st, toks)
+    } else if name == "unassert" {
+        cpp_assert_remove(st, toks)
+    } else if name == "ident" or name == "sccs" {
+        if len(toks) < 3 {
+            eprint("kaze-cpp: invalid #" + name + " directive")
+            exit(1)
+        }
+        text = toks[2].text
+        if len(text) < 2 or char_at(text, 0) != "\"" or char_at(text, len(text) - 1) != "\"" {
+            eprint("kaze-cpp: invalid #" + name + " directive (string required)")
+            exit(1)
+        }
+        if not st.collect {
+            push(st.out, "#ident " + text)
+        }
+    } else if name == "embed" {
+        cpp_poison_scan(st, toks, 2)
+        e = cpp_parse_embed_arg(st, toks, 2)
+        if e.bad != "" {
+            eprint("kaze-cpp: #embed: invalid argument '" + e.bad + "'")
+            exit(1)
+        }
+        text = cpp_embed_output(st, e)
+        if text != "" and not st.collect {
+            push(st.out, text)
+        }
+    } else if name == "error" {
+        msg = ""
+        i = 2
+        while i < len(toks) {
+            msg = msg + toks[i].text + " "
+            i = i + 1
+        }
+        eprint("kaze-cpp: error: " + trim(msg))
+        exit(1)
+    } else if name == "warning" {
+        return
+    } else if name == "pragma" {
+        line = cpp_pragma(st, toks, path)
+        if st.collect {
+            if line != "" {
+                content = ""
+                i = 2
+                while i < len(toks) {
+                    if i > 2 {
+                        content = content + " "
+                    }
+                    content = content + toks[i].text
+                    i = i + 1
+                }
+                if len(toks) > 2 {
+                    push(st.ptoks, CTok { text: content, file: st.cur_file, line: toks[2].line, pragma: true })
+                }
+            }
+        } else if line != "" {
+            push(st.out, line)
+        }
+    } else {
+        eprint("kaze-cpp: invalid preprocessing directive #" + name)
+        exit(1)
+    }
+}
+
+// ---- ファイル処理 ----
+
+// 収集中のトークン列に閉じていない括弧があるか（マクロ引数の途中か）。
+cpp_pending_open(toks: [CppTok]) bool {
+    depth = 0
+    for t in toks {
+        if t.text == "(" {
+            depth = depth + 1
+        } else if t.text == ")" {
+            depth = depth - 1
+        }
+    }
+    return depth > 0
+}
+
+cpp_process_file(st: CppState, path: str, display: str, next_index: int) {
+    prev_file = st.cur_file
+    prev_phys_file = st.phys_file
+    prev_next = st.cur_next
+    prev_delta = st.cur_delta
+    prev_level = st.include_level
+    st.cur_file = display
+    st.phys_file = path
+    st.cur_next = next_index
+    st.cur_delta = 0
+    st.include_level = prev_level + 1
+    src = read_file(path)
+    lines = cpp_tokenize(src)
+    conds: [CppCond] = []
+    pending: [CppTok] = []
+    i = 0
+    while i < len(lines) {
+        ln = lines[i]
+        // #line で指定された行番号を、この行のトークンに反映する。
+        for t in ln.toks {
+            t.line = t.line + st.cur_delta
+        }
+        if len(ln.toks) > 0 and cpp_is_hash(ln.toks[0].text) {
+            // マクロ引数の途中にあるディレクティブは、引数の収集を続ける。
+            if len(pending) > 0 and not cpp_pending_open(pending) {
+                cpp_emit_tokens(st, pending)
+                pending = []
+            }
+            cpp_handle_directive(st, ln, path, display, next_index, conds)
+        } else if cpp_active(conds) {
+            cpp_poison_scan(st, ln.toks, 0)
+            for t in ln.toks {
+                push(pending, t)
+            }
+        }
+        i = i + 1
+    }
+    if len(pending) > 0 {
+        cpp_emit_tokens(st, pending)
+    }
+    if len(conds) > 0 {
+        eprint("kaze-cpp: " + display + ": unterminated conditional directive")
+        exit(1)
+    }
+    st.cur_file = prev_file
+    st.phys_file = prev_phys_file
+    st.cur_next = prev_next
+    st.cur_delta = prev_delta
+    st.include_level = prev_level
+}
+
+cpp_preprocess(st: CppState, input: str, top_file: str) str {
+    st.out = []
+    st.include_level = -1
+    cpp_process_file(st, input, top_file, 0)
+    return cpp_join_lines(st.out, "\n")
+}
+
+// ---- エントリ ----
+
+cpp_new_state(dirs: [str], defines: [str]) CppState {
+    st = CppState {
+        macros: {},
+        dirs: dirs,
+        out: [],
+        once: {},
+        included: {},
+        undef: {},
+        cur_file: "",
+        phys_file: "",
+        cur_line: 1,
+        has_attribute: {},
+        has_builtin: {},
+        has_c_attribute: {},
+        has_feature: {},
+        has_extension: {},
+        has_cpp_attribute: {},
+        poison: {},
+        asserts: {},
+        cur_next: 0,
+        macro_stacks: {},
+        counter: 0,
+        include_level: 0,
+        base_file: "",
+        cur_delta: 0,
+        if_mode: false,
+        quiet: false,
+        collect: false,
+        ptoks: []
+    }
+    cpp_predef(st)
+    for def in defines {
+        cpp_add_define(st, def)
+    }
+    return st
+}
+
+cpp_main(input: str, dirs: [str], defines: [str], output: str) {
+    st = cpp_new_state(dirs, defines)
+    st.base_file = input
+    text = cpp_preprocess(st, input, input)
+    if output == "" {
+        print(text)
+    } else {
+        write_file(output, text)
+    }
+}
+
+cpp_handle_line(st: CppState, line: str, fname: str, lineno: int) {
+    st.cur_file = fname
+    st.cur_line = lineno
+    lines = cpp_tokenize(line)
+    conds: [CppCond] = []
+    for ln in lines {
+        if len(ln.toks) > 0 and cpp_is_hash(ln.toks[0].text) {
+            cpp_handle_directive(st, ln, fname, fname, 0, conds)
+        } else {
+            cpp_emit_tokens(st, ln.toks)
+        }
+    }
+}

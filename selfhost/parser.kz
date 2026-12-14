@@ -1,0 +1,1123 @@
+// Kaze selfhost: recursive-descent parser building the full M1-M8 AST.
+
+pack Parser {
+    tokens: [Token]
+    file: str
+    pos: int
+    allow_pack: bool
+    last_assignable: bool
+}
+
+parser_new(tokens: [Token], file: str) Parser {
+    return Parser {
+        tokens: tokens,
+        file: file,
+        pos: 0,
+        allow_pack: true,
+        last_assignable: false
+    }
+}
+
+p_peek(p: Parser) Token {
+    return p.tokens[p.pos]
+}
+
+p_peek_kind(p: Parser, offset: int) str {
+    idx = p.pos + offset
+    if idx >= len(p.tokens) {
+        return "EOF"
+    }
+    return p.tokens[idx].kind
+}
+
+p_advance(p: Parser) Token {
+    tok = p.tokens[p.pos]
+    if p.pos + 1 < len(p.tokens) {
+        p.pos = p.pos + 1
+    }
+    return tok
+}
+
+p_error(p: Parser, tok: Token, message: str) {
+    eprint(p.file + ":" + to_str(tok.line) + ":" + to_str(tok.col) + ": " + message)
+    exit(1)
+}
+
+p_expect(p: Parser, kind: str, label: str) Token {
+    tok = p.tokens[p.pos]
+    if tok.kind != kind {
+        p_error(p, tok, "expected " + label)
+    }
+    return p_advance(p)
+}
+
+p_skip_newlines(p: Parser) {
+    while p.tokens[p.pos].kind == "NEWLINE" {
+        p_advance(p)
+    }
+}
+
+is_type_start(kind: str) bool {
+    if kind == "KW_INT" or kind == "KW_BOOL" or kind == "KW_STR" {
+        return true
+    }
+    if kind == "KW_FLOAT" or kind == "KW_PTR" {
+        return true
+    }
+    if kind == "LBRACKET" or kind == "KW_MAP" or kind == "IDENT" {
+        return true
+    }
+    return false
+}
+
+is_builtin_kind(kind: str) bool {
+    if kind == "KW_LEN" or kind == "KW_CONTAINS" or kind == "KW_TO_STR" {
+        return true
+    }
+    if kind == "KW_PUSH" or kind == "KW_POP" or kind == "KW_HAS" or kind == "KW_KEYS" {
+        return true
+    }
+    if kind == "KW_SPLIT" or kind == "KW_RANGE" or kind == "KW_ARGS" or kind == "KW_ENV" {
+        return true
+    }
+    if kind == "KW_EXIT" or kind == "KW_READ_FILE" or kind == "KW_WRITE_FILE" {
+        return true
+    }
+    if kind == "KW_FILE_EXISTS" or kind == "KW_READ_LINES" or kind == "KW_READ_STDIN" {
+        return true
+    }
+    if kind == "KW_EPRINT" or kind == "KW_EXEC" or kind == "KW_EXEC_CODE" {
+        return true
+    }
+    if kind == "KW_TRIM" or kind == "KW_STARTS_WITH" or kind == "KW_ENDS_WITH" {
+        return true
+    }
+    if kind == "KW_REPLACE" or kind == "KW_TO_INT" {
+        return true
+    }
+    if kind == "KW_JSON_GET" or kind == "KW_JSON_HAS" or kind == "KW_JSON_ARRAY" {
+        return true
+    }
+    if kind == "KW_JSON_ENCODE_MAP" or kind == "KW_CHAR_AT" or kind == "KW_SUBSTR" {
+        return true
+    }
+    if kind == "KW_TO_FLOAT" or kind == "KW_FREE_LIST" or kind == "KW_FREE_MAP" {
+        return true
+    }
+    if kind == "KW_FREE_PACK" {
+        return true
+    }
+    if kind == "KW_LOAD_I32" or kind == "KW_LOAD_I64" or kind == "KW_LOAD_PTR" {
+        return true
+    }
+    if kind == "KW_LOAD_U8" or kind == "KW_LOAD_F64" {
+        return true
+    }
+    if kind == "KW_STORE_I32" or kind == "KW_STORE_I64" or kind == "KW_STORE_PTR" {
+        return true
+    }
+    if kind == "KW_STORE_U8" or kind == "KW_STORE_F64" {
+        return true
+    }
+    if kind == "KW_PTR_ADD" or kind == "KW_TO_PTR" {
+        return true
+    }
+    return false
+}
+
+new_expr(kind: str, line: int, col: int) Expr {
+    return Expr {
+        kind: kind,
+        int_val: 0,
+        str_val: "",
+        bool_val: false,
+        name: "",
+        op: "",
+        line: line,
+        col: col,
+        kids: [],
+        entries: [],
+        names: []
+    }
+}
+
+new_stmt(kind: str, line: int, col: int) Stmt {
+    return Stmt {
+        kind: kind,
+        name: "",
+        ty: "",
+        line: line,
+        col: col,
+        exprs: [],
+        body: [],
+        alt: [],
+        has_alt: false
+    }
+}
+
+parse_program(p: Parser) ParsedFile {
+    p_skip_newlines(p)
+    if p.tokens[p.pos].kind == "EOF" {
+        p_error(p, p.tokens[p.pos], "expected at least one function definition")
+    }
+
+    uses: [UseDecl] = []
+    cincs: [CIncludeDecl] = []
+    packs: [PackDef] = []
+    externs: [ExternDef] = []
+    fns: [FnDef] = []
+    globals: [GlobDef] = []
+    while p.tokens[p.pos].kind != "EOF" {
+        kind = p.tokens[p.pos].kind
+        if kind == "KW_USE" {
+            push(uses, parse_use(p))
+        } else if kind == "KW_CINCLUDE" {
+            push(cincs, parse_cinclude(p))
+        } else if kind == "KW_PACK" {
+            push(packs, parse_pack(p))
+        } else if kind == "KW_EXTERN" {
+            push(externs, parse_extern(p))
+        } else if kind == "IDENT" and p_peek_kind(p, 1) == "COLON" {
+            push(globals, parse_global(p))
+        } else {
+            push(fns, parse_function(p))
+        }
+        p_skip_newlines(p)
+    }
+    return ParsedFile { uses: uses, cincs: cincs, packs: packs, externs: externs, fns: fns, globals: globals }
+}
+
+parse_global(p: Parser) GlobDef {
+    name_tok = p.tokens[p.pos]
+    if name_tok.kind != "IDENT" {
+        p_error(p, name_tok, "expected global variable name")
+    }
+    p_advance(p)
+    p_expect(p, "COLON", "':'")
+    ty = parse_type_ref(p)
+    p_expect(p, "EQ", "'='")
+    init = parse_expr(p)
+    return GlobDef {
+        name: name_tok.text,
+        ty: ty,
+        init: init,
+        line: name_tok.line,
+        col: name_tok.col,
+        file: p.file
+    }
+}
+
+parse_use(p: Parser) UseDecl {
+    use_tok = p_expect(p, "KW_USE", "'use'")
+    path_tok = p.tokens[p.pos]
+    if path_tok.kind != "STR" {
+        p_error(p, path_tok, "expected a string path after 'use'")
+    }
+    p_advance(p)
+    return UseDecl { path: path_tok.text, line: use_tok.line, col: use_tok.col }
+}
+
+parse_cinclude(p: Parser) CIncludeDecl {
+    inc_tok = p_expect(p, "KW_CINCLUDE", "'cinclude'")
+    path_tok = p.tokens[p.pos]
+    if path_tok.kind != "STR" {
+        p_error(p, path_tok, "expected a C header path after 'cinclude'")
+    }
+    p_advance(p)
+    return CIncludeDecl {
+        path: path_tok.text,
+        file: p.file,
+        line: inc_tok.line,
+        col: inc_tok.col
+    }
+}
+
+parse_extern(p: Parser) ExternDef {
+    extern_tok = p_expect(p, "KW_EXTERN", "'extern'")
+
+    c_symbol = ""
+    if p.tokens[p.pos].kind == "STR" {
+        c_symbol = p.tokens[p.pos].text
+        p_advance(p)
+    }
+
+    name_tok = p.tokens[p.pos]
+    if name_tok.kind != "IDENT" {
+        p_error(p, name_tok, "expected extern function name")
+    }
+    p_advance(p)
+    if c_symbol == "" {
+        c_symbol = name_tok.text
+    }
+
+    p_expect(p, "LPAREN", "'('")
+    params: [ParamDef] = []
+    if p.tokens[p.pos].kind != "RPAREN" {
+        while true {
+            param_tok = p.tokens[p.pos]
+            if param_tok.kind != "IDENT" {
+                p_error(p, param_tok, "expected parameter name")
+            }
+            p_advance(p)
+            p_expect(p, "COLON", "':'")
+            ty = parse_type_ref(p)
+            push(params, ParamDef {
+                name: param_tok.text,
+                ty: ty,
+                line: param_tok.line,
+                col: param_tok.col
+            })
+            if p.tokens[p.pos].kind == "COMMA" {
+                p_advance(p)
+            } else {
+                break
+            }
+        }
+    }
+    p_expect(p, "RPAREN", "')'")
+
+    ret = TypeRef { text: "void" }
+    if is_type_start(p.tokens[p.pos].kind) {
+        ret = parse_type_ref(p)
+    }
+
+    return ExternDef {
+        name: name_tok.text,
+        c_symbol: c_symbol,
+        params: params,
+        ret: ret,
+        line: extern_tok.line,
+        col: extern_tok.col,
+        file: p.file
+    }
+}
+
+parse_pack(p: Parser) PackDef {
+    pack_tok = p_expect(p, "KW_PACK", "'pack'")
+    name_tok = p.tokens[p.pos]
+    if name_tok.kind != "IDENT" {
+        p_error(p, name_tok, "expected pack name")
+    }
+    p_advance(p)
+
+    p_expect(p, "LBRACE", "'{'")
+    p_skip_newlines(p)
+    fields: [FieldDef] = []
+    while p.tokens[p.pos].kind != "RBRACE" {
+        if p.tokens[p.pos].kind == "EOF" {
+            p_error(p, p.tokens[p.pos], "expected '}' to close pack definition")
+        }
+        field_tok = p.tokens[p.pos]
+        if field_tok.kind != "IDENT" {
+            p_error(p, field_tok, "expected field name")
+        }
+        p_advance(p)
+        p_expect(p, "COLON", "':'")
+        ty = parse_type_ref(p)
+        push(fields, FieldDef { name: field_tok.text, ty: ty, line: field_tok.line, col: field_tok.col })
+
+        kind = p.tokens[p.pos].kind
+        if kind == "RBRACE" {
+            break
+        } else if kind == "COMMA" {
+            p_advance(p)
+            p_skip_newlines(p)
+        } else if kind == "NEWLINE" {
+            p_skip_newlines(p)
+        } else {
+            p_error(p, p.tokens[p.pos], "expected ',' or a newline between pack fields")
+        }
+    }
+    if len(fields) == 0 {
+        p_error(p, pack_tok, "pack '" + name_tok.text + "' must have at least one field")
+    }
+    p_expect(p, "RBRACE", "'}'")
+    return PackDef {
+        name: name_tok.text,
+        fields: fields,
+        line: pack_tok.line,
+        col: pack_tok.col,
+        file: p.file
+    }
+}
+
+parse_type_ref(p: Parser) TypeRef {
+    tok = p.tokens[p.pos]
+    if tok.kind == "KW_INT" {
+        p_advance(p)
+        return TypeRef { text: "int" }
+    } else if tok.kind == "KW_FLOAT" {
+        p_advance(p)
+        return TypeRef { text: "float" }
+    } else if tok.kind == "KW_PTR" {
+        p_advance(p)
+        return TypeRef { text: "ptr" }
+    } else if tok.kind == "KW_BOOL" {
+        p_advance(p)
+        return TypeRef { text: "bool" }
+    } else if tok.kind == "KW_STR" {
+        p_advance(p)
+        return TypeRef { text: "str" }
+    } else if tok.kind == "LBRACKET" {
+        p_advance(p)
+        elem = parse_type_ref(p)
+        p_expect(p, "RBRACKET", "']'")
+        return TypeRef { text: "[" + elem.text + "]" }
+    } else if tok.kind == "KW_MAP" {
+        p_advance(p)
+        p_expect(p, "LBRACKET", "'['")
+        if p.tokens[p.pos].kind != "KW_STR" {
+            p_error(p, p.tokens[p.pos], "map key type must be 'str'")
+        }
+        p_advance(p)
+        p_expect(p, "COMMA", "','")
+        value_ty = parse_type_ref(p)
+        p_expect(p, "RBRACKET", "']'")
+        return TypeRef { text: "map[str," + value_ty.text + "]" }
+    } else if tok.kind == "IDENT" {
+        if tok.text == "void" {
+            p_error(p, tok, "undefined type 'void'")
+        }
+        p_advance(p)
+        return TypeRef { text: tok.text }
+    }
+    p_error(p, tok, "expected type ('int', 'bool', 'str', '[...]', 'map[str, ...]' or a pack name)")
+    return TypeRef { text: "void" }
+}
+
+parse_function(p: Parser) FnDef {
+    name_tok = p.tokens[p.pos]
+    if name_tok.kind != "IDENT" {
+        p_error(p, name_tok, "expected function name")
+    }
+    p_advance(p)
+
+    p_expect(p, "LPAREN", "'('")
+    params: [ParamDef] = []
+    if p.tokens[p.pos].kind != "RPAREN" {
+        while true {
+            param_tok = p.tokens[p.pos]
+            if param_tok.kind != "IDENT" {
+                p_error(p, param_tok, "expected parameter name")
+            }
+            p_advance(p)
+            p_expect(p, "COLON", "':'")
+            ty = parse_type_ref(p)
+            push(params, ParamDef {
+                name: param_tok.text,
+                ty: ty,
+                line: param_tok.line,
+                col: param_tok.col
+            })
+            if p.tokens[p.pos].kind == "COMMA" {
+                p_advance(p)
+            } else {
+                break
+            }
+        }
+    }
+    p_expect(p, "RPAREN", "')'")
+
+    ret = TypeRef { text: "void" }
+    if is_type_start(p.tokens[p.pos].kind) {
+        ret = parse_type_ref(p)
+    }
+
+    body = parse_block(p)
+    if len(body) == 0 {
+        p_error(p, name_tok, "expected at least one statement in '" + name_tok.text + "'")
+    }
+    return FnDef {
+        name: name_tok.text,
+        params: params,
+        ret: ret,
+        body: body,
+        line: name_tok.line,
+        col: name_tok.col,
+        file: p.file
+    }
+}
+
+parse_block(p: Parser) [Stmt] {
+    p_expect(p, "LBRACE", "'{'")
+    p_skip_newlines(p)
+    if p.tokens[p.pos].kind == "RBRACE" {
+        p_advance(p)
+        return []
+    }
+
+    stmts: [Stmt] = []
+    while true {
+        if p.tokens[p.pos].kind == "EOF" {
+            p_error(p, p.tokens[p.pos], "expected '}' to close block")
+        }
+        push(stmts, parse_stmt(p))
+        if p.tokens[p.pos].kind == "RBRACE" {
+            p_advance(p)
+            break
+        }
+        if p.tokens[p.pos].kind == "NEWLINE" {
+            p_skip_newlines(p)
+            if p.tokens[p.pos].kind == "RBRACE" {
+                p_advance(p)
+                break
+            }
+            continue
+        }
+        p_error(p, p.tokens[p.pos], "expected a newline between statements")
+    }
+    return stmts
+}
+
+parse_stmt(p: Parser) Stmt {
+    tok = p.tokens[p.pos]
+    kind = tok.kind
+    if kind == "KW_PRINT" {
+        return parse_print(p)
+    } else if kind == "KW_RETURN" {
+        return parse_return(p)
+    } else if kind == "KW_IF" {
+        return parse_if(p)
+    } else if kind == "KW_WHILE" {
+        return parse_while(p)
+    } else if kind == "KW_FOR" {
+        return parse_for(p)
+    } else if kind == "KW_BREAK" {
+        p_advance(p)
+        return new_stmt("Break", tok.line, tok.col)
+    } else if kind == "KW_CONTINUE" {
+        p_advance(p)
+        return new_stmt("Continue", tok.line, tok.col)
+    } else if kind == "LBRACE" {
+        st = new_stmt("Block", tok.line, tok.col)
+        st.body = parse_block(p)
+        return st
+    } else if kind == "IDENT" {
+        next_kind = p_peek_kind(p, 1)
+        if next_kind == "COLON" {
+            return parse_typed_decl(p)
+        } else if next_kind == "EQ" {
+            return parse_assign_or_infer(p)
+        } else {
+            return parse_expr_or_assign(p)
+        }
+    } else if kind == "INT" or kind == "FLOAT" or kind == "STR" or kind == "KW_TRUE" or kind == "KW_FALSE" {
+        return parse_expr_or_assign(p)
+    } else if kind == "KW_NULL" or kind == "KW_FN_PTR" {
+        return parse_expr_or_assign(p)
+    } else if kind == "KW_NOT" {
+        return parse_expr_or_assign(p)
+    } else if kind == "LBRACKET" or kind == "LPAREN" or kind == "PLUS" or kind == "MINUS" {
+        return parse_expr_or_assign(p)
+    } else if is_builtin_kind(kind) {
+        return parse_expr_or_assign(p)
+    }
+    p_error(p, tok, "expected statement")
+    return new_stmt("Expr", tok.line, tok.col)
+}
+
+parse_if(p: Parser) Stmt {
+    if_tok = p_expect(p, "KW_IF", "'if'")
+    cond = parse_expr_no_pack(p)
+    then_body = parse_block(p)
+
+    alt: [Stmt] = []
+    has_alt = false
+    saved = p.pos
+    p_skip_newlines(p)
+    if p.tokens[p.pos].kind == "KW_ELSE" {
+        has_alt = true
+        else_tok = p.tokens[p.pos]
+        p_advance(p)
+        p_skip_newlines(p)
+        if p.tokens[p.pos].kind == "KW_IF" {
+            push(alt, parse_if(p))
+        } else {
+            block_st = new_stmt("Block", else_tok.line, else_tok.col)
+            block_st.body = parse_block(p)
+            push(alt, block_st)
+        }
+    } else {
+        p.pos = saved
+    }
+
+    st = new_stmt("If", if_tok.line, if_tok.col)
+    push(st.exprs, cond)
+    st.body = then_body
+    st.alt = alt
+    st.has_alt = has_alt
+    return st
+}
+
+parse_while(p: Parser) Stmt {
+    while_tok = p_expect(p, "KW_WHILE", "'while'")
+    cond = parse_expr_no_pack(p)
+    body = parse_block(p)
+    st = new_stmt("While", while_tok.line, while_tok.col)
+    push(st.exprs, cond)
+    st.body = body
+    return st
+}
+
+parse_for(p: Parser) Stmt {
+    for_tok = p_expect(p, "KW_FOR", "'for'")
+    name_tok = p.tokens[p.pos]
+    if name_tok.kind != "IDENT" {
+        p_error(p, name_tok, "expected loop variable name")
+    }
+    p_advance(p)
+    p_expect(p, "KW_IN", "'in'")
+    iter = parse_expr_no_pack(p)
+    body = parse_block(p)
+    st = new_stmt("For", for_tok.line, for_tok.col)
+    st.name = name_tok.text
+    push(st.exprs, iter)
+    st.body = body
+    return st
+}
+
+parse_typed_decl(p: Parser) Stmt {
+    name_tok = p.tokens[p.pos]
+    p_advance(p)
+    p_expect(p, "COLON", "':'")
+    ty = parse_type_ref(p)
+    p_expect(p, "EQ", "'='")
+    init = parse_expr(p)
+    st = new_stmt("TypedDecl", name_tok.line, name_tok.col)
+    st.name = name_tok.text
+    st.ty = ty.text
+    push(st.exprs, init)
+    return st
+}
+
+parse_assign_or_infer(p: Parser) Stmt {
+    name_tok = p.tokens[p.pos]
+    p_advance(p)
+    p_expect(p, "EQ", "'='")
+    value = parse_expr(p)
+    st = new_stmt("AssignOrInfer", name_tok.line, name_tok.col)
+    st.name = name_tok.text
+    push(st.exprs, value)
+    return st
+}
+
+p_skip_bracketed(p: Parser, start: int) int {
+    depth = 0
+    idx = start
+    while idx < len(p.tokens) {
+        kind = p.tokens[idx].kind
+        if kind == "LBRACKET" {
+            depth = depth + 1
+        } else if kind == "RBRACKET" {
+            depth = depth - 1
+            if depth == 0 {
+                return idx + 1
+            }
+        } else if kind == "EOF" {
+            return -1
+        }
+        idx = idx + 1
+    }
+    return -1
+}
+
+is_assignable_ahead(p: Parser) bool {
+    idx = p.pos
+    if idx >= len(p.tokens) or p.tokens[idx].kind != "IDENT" {
+        return false
+    }
+    idx = idx + 1
+    while idx < len(p.tokens) {
+        kind = p.tokens[idx].kind
+        if kind == "LBRACKET" {
+            idx = p_skip_bracketed(p, idx)
+            if idx < 0 {
+                return false
+            }
+        } else if kind == "DOT" {
+            if idx + 1 >= len(p.tokens) or p.tokens[idx + 1].kind != "IDENT" {
+                return false
+            }
+            idx = idx + 2
+        } else {
+            break
+        }
+    }
+    if idx >= len(p.tokens) {
+        return false
+    }
+    return p.tokens[idx].kind == "EQ"
+}
+
+parse_expr_or_assign(p: Parser) Stmt {
+    expr = parse_expr(p)
+    if p.tokens[p.pos].kind != "EQ" {
+        st = new_stmt("Expr", expr.line, expr.col)
+        push(st.exprs, expr)
+        return st
+    }
+    eq_tok = p.tokens[p.pos]
+    if not p.last_assignable {
+        p_error(p, eq_tok, "invalid assignment target")
+    }
+    p_advance(p)
+    value = parse_expr(p)
+    if expr.kind == "Var" {
+        st = new_stmt("AssignOrInfer", expr.line, expr.col)
+        st.name = expr.name
+        push(st.exprs, value)
+        return st
+    } else if expr.kind == "Index" {
+        st = new_stmt("IndexAssign", expr.line, expr.col)
+        push(st.exprs, expr.kids[0])
+        push(st.exprs, expr.kids[1])
+        push(st.exprs, value)
+        return st
+    } else if expr.kind == "Field" {
+        st = new_stmt("FieldAssign", expr.line, expr.col)
+        push(st.exprs, expr.kids[0])
+        st.name = expr.name
+        push(st.exprs, value)
+        return st
+    }
+    p_error(p, eq_tok, "invalid assignment target")
+    return new_stmt("Expr", eq_tok.line, eq_tok.col)
+}
+
+parse_print(p: Parser) Stmt {
+    print_tok = p_expect(p, "KW_PRINT", "'print'")
+    p_expect(p, "LPAREN", "'('")
+    expr = parse_expr(p)
+    p_expect(p, "RPAREN", "')'")
+    st = new_stmt("Print", print_tok.line, print_tok.col)
+    push(st.exprs, expr)
+    return st
+}
+
+parse_return(p: Parser) Stmt {
+    ret_tok = p_expect(p, "KW_RETURN", "'return'")
+    st = new_stmt("Return", ret_tok.line, ret_tok.col)
+    kind = p.tokens[p.pos].kind
+    if kind == "NEWLINE" or kind == "RBRACE" or kind == "EOF" {
+        return st
+    }
+    push(st.exprs, parse_expr(p))
+    return st
+}
+
+parse_expr(p: Parser) Expr {
+    return parse_logic_or(p)
+}
+
+parse_expr_no_pack(p: Parser) Expr {
+    saved = p.allow_pack
+    p.allow_pack = false
+    result = parse_expr(p)
+    p.allow_pack = saved
+    return result
+}
+
+parse_logic_or(p: Parser) Expr {
+    lhs = parse_logic_and(p)
+    while p.tokens[p.pos].kind == "KW_OR" {
+        op_tok = p_advance(p)
+        rhs = parse_logic_and(p)
+        lhs = mk_binary("or", lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_logic_and(p: Parser) Expr {
+    lhs = parse_logic_not(p)
+    while p.tokens[p.pos].kind == "KW_AND" {
+        op_tok = p_advance(p)
+        rhs = parse_logic_not(p)
+        lhs = mk_binary("and", lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_logic_not(p: Parser) Expr {
+    if p.tokens[p.pos].kind == "KW_NOT" {
+        op_tok = p_advance(p)
+        inner = parse_logic_not(p)
+        p.last_assignable = false
+        return mk_unary("not", inner, op_tok.line, op_tok.col)
+    }
+    return parse_equality(p)
+}
+
+parse_equality(p: Parser) Expr {
+    lhs = parse_relational(p)
+    while p.tokens[p.pos].kind == "EQEQ" or p.tokens[p.pos].kind == "NE" {
+        op_tok = p_advance(p)
+        rhs = parse_relational(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_relational(p: Parser) Expr {
+    lhs = parse_bit_or(p)
+    while p.tokens[p.pos].kind == "LT" or p.tokens[p.pos].kind == "LE" or p.tokens[p.pos].kind == "GT" or p.tokens[p.pos].kind == "GE" {
+        op_tok = p_advance(p)
+        rhs = parse_bit_or(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_bit_or(p: Parser) Expr {
+    lhs = parse_bit_xor(p)
+    while p.tokens[p.pos].kind == "PIPE" {
+        op_tok = p_advance(p)
+        rhs = parse_bit_xor(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_bit_xor(p: Parser) Expr {
+    lhs = parse_bit_and(p)
+    while p.tokens[p.pos].kind == "CARET" {
+        op_tok = p_advance(p)
+        rhs = parse_bit_and(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_bit_and(p: Parser) Expr {
+    lhs = parse_shift(p)
+    while p.tokens[p.pos].kind == "AMP" {
+        op_tok = p_advance(p)
+        rhs = parse_shift(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_shift(p: Parser) Expr {
+    lhs = parse_add(p)
+    while p.tokens[p.pos].kind == "SHL" or p.tokens[p.pos].kind == "SHR" {
+        op_tok = p_advance(p)
+        rhs = parse_add(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_add(p: Parser) Expr {
+    lhs = parse_mul(p)
+    while p.tokens[p.pos].kind == "PLUS" or p.tokens[p.pos].kind == "MINUS" {
+        op_tok = p_advance(p)
+        rhs = parse_mul(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_mul(p: Parser) Expr {
+    lhs = parse_unary(p)
+    while p.tokens[p.pos].kind == "STAR" or p.tokens[p.pos].kind == "SLASH" or p.tokens[p.pos].kind == "PERCENT" {
+        op_tok = p_advance(p)
+        rhs = parse_unary(p)
+        lhs = mk_binary(op_tok.text, lhs, rhs, op_tok.line, op_tok.col)
+        p.last_assignable = false
+    }
+    return lhs
+}
+
+parse_unary(p: Parser) Expr {
+    if p.tokens[p.pos].kind == "PLUS" or p.tokens[p.pos].kind == "MINUS" {
+        op_tok = p_advance(p)
+        inner = parse_unary(p)
+        p.last_assignable = false
+        return mk_unary(op_tok.text, inner, op_tok.line, op_tok.col)
+    }
+    return parse_postfix(p)
+}
+
+parse_postfix(p: Parser) Expr {
+    expr = parse_primary(p)
+    while true {
+        kind = p.tokens[p.pos].kind
+        if kind == "LBRACKET" {
+            p_advance(p)
+            index = parse_expr(p)
+            p_expect(p, "RBRACKET", "']'")
+            node = new_expr("Index", expr.line, expr.col)
+            push(node.kids, expr)
+            push(node.kids, index)
+            expr = node
+            p.last_assignable = true
+        } else if kind == "DOT" {
+            p_advance(p)
+            field_tok = p.tokens[p.pos]
+            if field_tok.kind != "IDENT" {
+                p_error(p, field_tok, "expected a field name after '.'")
+            }
+            p_advance(p)
+            node = new_expr("Field", expr.line, expr.col)
+            push(node.kids, expr)
+            node.name = field_tok.text
+            expr = node
+            p.last_assignable = true
+        } else {
+            break
+        }
+    }
+    return expr
+}
+
+mk_unary(op: str, inner: Expr, line: int, col: int) Expr {
+    node = new_expr("Unary", line, col)
+    node.op = op
+    push(node.kids, inner)
+    return node
+}
+
+mk_binary(op: str, lhs: Expr, rhs: Expr, line: int, col: int) Expr {
+    node = new_expr("Binary", line, col)
+    node.op = op
+    push(node.kids, lhs)
+    push(node.kids, rhs)
+    return node
+}
+
+parse_arglist(p: Parser) [Expr] {
+    arglist: [Expr] = []
+    if p.tokens[p.pos].kind == "RPAREN" {
+        return arglist
+    }
+    while true {
+        push(arglist, parse_expr(p))
+        if p.tokens[p.pos].kind == "COMMA" {
+            p_advance(p)
+        } else {
+            break
+        }
+    }
+    return arglist
+}
+
+parse_list_lit(p: Parser) Expr {
+    start_tok = p_expect(p, "LBRACKET", "'['")
+    node = new_expr("ListLit", start_tok.line, start_tok.col)
+    if p.tokens[p.pos].kind != "RBRACKET" {
+        while true {
+            push(node.kids, parse_expr(p))
+            if p.tokens[p.pos].kind == "COMMA" {
+                p_advance(p)
+                if p.tokens[p.pos].kind == "RBRACKET" {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    p_expect(p, "RBRACKET", "']'")
+    return node
+}
+
+parse_map_lit(p: Parser) Expr {
+    start_tok = p_expect(p, "LBRACE", "'{'")
+    node = new_expr("MapLit", start_tok.line, start_tok.col)
+    p_skip_newlines(p)
+    if p.tokens[p.pos].kind != "RBRACE" {
+        while true {
+            key = parse_expr(p)
+            p_expect(p, "COLON", "':'")
+            value = parse_expr(p)
+            push(node.kids, key)
+            push(node.entries, value)
+            p_skip_newlines(p)
+            if p.tokens[p.pos].kind == "COMMA" {
+                p_advance(p)
+                p_skip_newlines(p)
+                if p.tokens[p.pos].kind == "RBRACE" {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        p_skip_newlines(p)
+    }
+    p_expect(p, "RBRACE", "'}'")
+    return node
+}
+
+is_pack_lit_ahead(p: Parser) bool {
+    idx = p.pos + 1
+    while idx < len(p.tokens) and p.tokens[idx].kind == "NEWLINE" {
+        idx = idx + 1
+    }
+    if idx + 1 >= len(p.tokens) {
+        return false
+    }
+    return p.tokens[idx].kind == "IDENT" and p.tokens[idx + 1].kind == "COLON"
+}
+
+parse_pack_lit(p: Parser, name: str, line: int, col: int) Expr {
+    node = new_expr("PackLit", line, col)
+    node.name = name
+    p_expect(p, "LBRACE", "'{'")
+    p_skip_newlines(p)
+    if p.tokens[p.pos].kind != "RBRACE" {
+        while true {
+            field_tok = p.tokens[p.pos]
+            if field_tok.kind != "IDENT" {
+                p_error(p, field_tok, "expected field name")
+            }
+            p_advance(p)
+            p_expect(p, "COLON", "':'")
+            value = parse_expr(p)
+            push(node.names, field_tok.text)
+            push(node.kids, value)
+            p_skip_newlines(p)
+            if p.tokens[p.pos].kind == "COMMA" {
+                p_advance(p)
+                p_skip_newlines(p)
+                if p.tokens[p.pos].kind == "RBRACE" {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        p_skip_newlines(p)
+    }
+    p_expect(p, "RBRACE", "'}'")
+    return node
+}
+
+p_int_literal_in_range(text: str) bool {
+    value = 0
+    i = 0
+    while i < len(text) {
+        d = to_int(char_at(text, i))
+        if value > 922337203685477580 {
+            return false
+        }
+        if value == 922337203685477580 and d > 7 {
+            return false
+        }
+        value = value * 10 + d
+        i = i + 1
+    }
+    return true
+}
+
+parse_primary(p: Parser) Expr {
+    tok = p.tokens[p.pos]
+    kind = tok.kind
+    if kind == "INT" {
+        if not p_int_literal_in_range(tok.text) {
+            p_error(p, tok, "integer literal out of range: " + tok.text)
+        }
+        p_advance(p)
+        node = new_expr("Int", tok.line, tok.col)
+        node.int_val = to_int(tok.text)
+        p.last_assignable = false
+        return node
+    } else if kind == "FLOAT" {
+        p_advance(p)
+        node = new_expr("Float", tok.line, tok.col)
+        node.str_val = tok.text
+        p.last_assignable = false
+        return node
+    } else if kind == "KW_NULL" {
+        p_advance(p)
+        node = new_expr("Null", tok.line, tok.col)
+        p.last_assignable = false
+        return node
+    } else if kind == "KW_FN_PTR" {
+        p_advance(p)
+        p_expect(p, "LPAREN", "'('")
+        name_tok = p.tokens[p.pos]
+        if name_tok.kind != "IDENT" {
+            p_error(p, name_tok, "expected a user-defined function name in 'fn_ptr'")
+        }
+        p_advance(p)
+        p_expect(p, "RPAREN", "')'")
+        node = new_expr("FnPtr", tok.line, tok.col)
+        node.name = name_tok.text
+        p.last_assignable = false
+        return node
+    } else if kind == "STR" {
+        p_advance(p)
+        node = new_expr("Str", tok.line, tok.col)
+        node.str_val = tok.text
+        p.last_assignable = false
+        return node
+    } else if kind == "KW_TRUE" {
+        p_advance(p)
+        node = new_expr("Bool", tok.line, tok.col)
+        node.bool_val = true
+        p.last_assignable = false
+        return node
+    } else if kind == "KW_FALSE" {
+        p_advance(p)
+        node = new_expr("Bool", tok.line, tok.col)
+        node.bool_val = false
+        p.last_assignable = false
+        return node
+    } else if kind == "LBRACKET" {
+        node = parse_list_lit(p)
+        p.last_assignable = false
+        return node
+    } else if kind == "LBRACE" {
+        node = parse_map_lit(p)
+        p.last_assignable = false
+        return node
+    } else if is_builtin_kind(kind) {
+        p_advance(p)
+        p_expect(p, "LPAREN", "'('")
+        arglist = parse_arglist(p)
+        p_expect(p, "RPAREN", "')'")
+        node = new_expr("Call", tok.line, tok.col)
+        node.name = tok.text
+        node.kids = arglist
+        p.last_assignable = false
+        return node
+    } else if kind == "IDENT" {
+        p_advance(p)
+        if p.tokens[p.pos].kind == "LPAREN" {
+            p_advance(p)
+            arglist = parse_arglist(p)
+            p_expect(p, "RPAREN", "')'")
+            node = new_expr("Call", tok.line, tok.col)
+            node.name = tok.text
+            node.kids = arglist
+            p.last_assignable = false
+            return node
+        } else if p.allow_pack and p.tokens[p.pos].kind == "LBRACE" and is_pack_lit_ahead(p) {
+            node = parse_pack_lit(p, tok.text, tok.line, tok.col)
+            p.last_assignable = false
+            return node
+        } else {
+            node = new_expr("Var", tok.line, tok.col)
+            node.name = tok.text
+            p.last_assignable = true
+            return node
+        }
+    } else if kind == "LPAREN" {
+        p_advance(p)
+        inner = parse_expr(p)
+        p_expect(p, "RPAREN", "')'")
+        return inner
+    }
+    p_error(p, tok, "expected expression")
+    return new_expr("Int", tok.line, tok.col)
+}
