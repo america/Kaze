@@ -1649,6 +1649,34 @@ fn analyze_call(
             }
             Ok(Type::Ptr)
         }
+        "str_as_ptr" => {
+            if args.len() != 1 {
+                return arity_error(name, 1, args.len(), span);
+            }
+            let ty = analyze_expr_expected(&args[0], Some(&Type::Str), scopes, signatures, packs)?;
+            if ty != Type::Str {
+                return Err(CompileError::new(
+                    span.line,
+                    span.col,
+                    format!("'str_as_ptr' expects str, but got '{}'", type_name(&ty)),
+                ));
+            }
+            Ok(Type::Ptr)
+        }
+        "ptr_as_str" => {
+            if args.len() != 1 {
+                return arity_error(name, 1, args.len(), span);
+            }
+            let ty = analyze_expr_expected(&args[0], Some(&Type::Ptr), scopes, signatures, packs)?;
+            if ty != Type::Ptr {
+                return Err(CompileError::new(
+                    span.line,
+                    span.col,
+                    format!("'ptr_as_str' expects ptr, but got '{}'", type_name(&ty)),
+                ));
+            }
+            Ok(Type::Str)
+        }
         "json_get" => {
             if args.len() != 2 {
                 return arity_error(name, 2, args.len(), span);

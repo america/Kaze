@@ -254,29 +254,31 @@ sema_collect_globals(globals: [GlobDef], sigs: map[str, SemFnSig]) map[str, str]
     return types
 }
 
-sema_analyze(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef], input_file: str) {
+sema_analyze_impl(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef], input_file: str, require_main: bool) {
     pinfos = sema_collect_packs(packs)
     sema_check_pack_cycles(packs)
     names = sema_pack_names(packs)
     sigs = sema_collect_signatures(fns, externs, names)
     global_types = sema_collect_globals(globals, sigs)
 
-    has_user_main = false
-    for fn in fns {
-        if fn.name == "main" {
-            has_user_main = true
+    if require_main {
+        has_user_main = false
+        for fn in fns {
+            if fn.name == "main" {
+                has_user_main = true
+            }
         }
-    }
-    if not has_user_main {
-        if len(fns) == 0 {
-            sema_fail(input_file, 0, 0, "missing 'main' function")
+        if not has_user_main {
+            if len(fns) == 0 {
+                sema_fail(input_file, 0, 0, "missing 'main' function")
+            }
+            first = fns[0]
+            sema_fail(first.file, first.line, first.col, "missing 'main' function")
         }
-        first = fns[0]
-        sema_fail(first.file, first.line, first.col, "missing 'main' function")
-    }
-    main_sig = sigs["main"]
-    if len(main_sig.params) != 0 {
-        sema_fail(main_sig.file, main_sig.line, main_sig.col, "'main' must not take parameters")
+        main_sig = sigs["main"]
+        if len(main_sig.params) != 0 {
+            sema_fail(main_sig.file, main_sig.line, main_sig.col, "'main' must not take parameters")
+        }
     }
 
     for fn in fns {
@@ -288,6 +290,14 @@ sema_analyze(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [Glo
         sema_check_type(sema_effective_return(fn), sema_pack_names(packs), fn.file, fn.line, fn.col)
         sema_stmts(fn.body, scopes, sigs, pinfos, fn, 0)
     }
+}
+
+sema_analyze(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef], input_file: str) {
+    sema_analyze_impl(packs, externs, fns, globals, input_file, true)
+}
+
+sema_analyze_runtime(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef], input_file: str) {
+    sema_analyze_impl(packs, externs, fns, globals, input_file, false)
 }
 
 // The pack-name set is rebuilt cheaply; used only for parameter/return checks.
@@ -940,6 +950,14 @@ sema_call(expr: Expr, scopes: [map[str, str]], sigs: map[str, SemFnSig], packs: 
         sema_need_type(arglist[0], "ptr", scopes, sigs, packs, fn)
         sema_need_type(arglist[1], "int", scopes, sigs, packs, fn)
         return "ptr"
+    } else if name == "str_as_ptr" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "str", scopes, sigs, packs, fn)
+        return "ptr"
+    } else if name == "ptr_as_str" {
+        sema_need_arity(name, 1, arglist, fn, expr)
+        sema_need_type(arglist[0], "ptr", scopes, sigs, packs, fn)
+        return "str"
     }
 
     if not has(sigs, name) {

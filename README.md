@@ -1,6 +1,6 @@
 # Kaze
 
-> 注: このリポジトリの設計・実装の大半は、方針決定と確認を人間が行い、コード生成は AI エージェント（Claude Code / DeepSeek / GLM / Gemini）を用いて進めています。
+> 注: このリポジトリの設計・実装の大半は、方針決定と確認を人間が行い、コード生成は AI エージェント（Claude Code / DeepSeek / GLM / Gemini）を用いて進めています。GitHub の Contributors 欄にはアカウント紐づけ仕様上オーナーのみが表示されますが、各コミットの Author に実際の生成元を記録しています。
 
 読みやすさと速さを両立する自作プログラミング言語です。`.kz` ソースを Linux x86_64 向けのネイティブ実行ファイルへコンパイルします。
 
@@ -59,7 +59,7 @@ C ライブラリをリンクする場合は `-l <lib>`・`--c-file <path.c>`・
 - 型変換: `to_float(x)`（`int` / `str` → `float`）、`to_int(x)`（`str` / `float` → `int`、0 方向切り捨て。`ptr` はビット列を `int` として解釈）、`to_str(x)`（`int` / `float` → `str`、`%g`）、`to_ptr(n)`（`int` → `ptr`、ビット再解釈）
 - コールバック関数ポインタ: `fn_ptr(name)`（ユーザー定義関数のアドレスを `ptr` として取得し、`extern` 経由で C コールバックへ渡せる）
 - ポインタ読み書き（生メモリアクセス）: `load_i32` / `load_i64` / `load_ptr` / `load_u8` / `load_f64`（`p` の指すメモリを読む）、`store_i32` / `store_i64` / `store_ptr` / `store_u8` / `store_f64`（`p` の指すメモリへ書く）、`ptr_add(p, offset)`（バイト単位のアドレス加算）。境界・`NULL` チェックはしない（C の生ポインタと同じ）
-- メモリ解放: `free_list(xs)`、`free_map(m)`、`free_pack(p)`（浅い解放。`NULL` は安全に無視）
+- メモリ管理: ヒープ値（文字列・リスト・辞書・`pack`）は自前の保守的 GC が自動回収します（M20）。`free_list(xs)` / `free_map(m)` / `free_pack(p)` は互換性のため残っていますが no-op です。C FFI の `c_malloc` / `c_calloc` で確保した領域は GC 管理外なので `c_free` で明示的に解放します
 - 独自データ型 `pack`: `pack Item { name: str, price: int }`、生成 `Item { name: "tea", price: 120 }`、参照・代入 `item.price`
 - 複数ファイル分割: `use "lib/math.kz"`（相対パス、推移的・ダイヤモンド依存の重複取り込みなし）
 - C FFI: `extern` 宣言で C 関数を直接呼び出し（例: `extern "strlen" c_strlen(s: str) int`。`"..."` 省略時は関数名を C シンボルに使用。戻り値型省略時は `void`）
@@ -133,7 +133,7 @@ main() {
 }
 ```
 
-`float`・`fn_ptr`・メモリ解放の例：
+`float`・`fn_ptr`・`pack` の例：
 
 ```text
 pack Vec2 {
@@ -160,7 +160,6 @@ main() {
     p = fn_ptr(scale)
     print(p != null)
 
-    free_pack(v)
     print("done")
 }
 ```
@@ -188,27 +187,32 @@ main() {
 
 その他のサンプルは `examples/` にあります。
 
-## セルフホスティング（M9〜M15 完全追従）
+## セルフホスティング（M20〜M23 で完全セルフホスト達成）
 
-`selfhost/` に Kaze 自身で書いたフルコンパイラ（Lexer / AST / Parser / Sema / x86_64 Codegen）があります。M10〜M15 の全機能（`extern`・`ptr`/`null`・ビット演算・`float`・`fn_ptr`・`free_*`・グローバル変数・`load_*`/`store_*`/`ptr_add`・`to_ptr`）にも対応しており、Stage 0（Rust 版 `kaze`）から Stage 1（`kaze1`）をビルドし、`kaze1` で自分自身をコンパイルして Stage 2（`kaze2`）を生成・固定点一致させることができます。
+`selfhost/` に Kaze 自身で書いたフルコンパイラがあります。M9〜M15 の機能（Lexer / AST / Parser / Sema / x86_64 Codegen、`extern`・`ptr`/`null`・ビット演算・`float`・`fn_ptr`・グローバル変数・`load_*`/`store_*`/`ptr_add`・`to_ptr`）に加え、M20〜M23 でコンパイラ外部のツールチェーン依存を段階的に廃止しました。
+
+- **M20 自前 GC**: 保守的マーク＆スイープ GC（`selfhost/runtime/rt_gc.kz`）。全ヒープ値（文字列・リスト・辞書・`pack`）を自動回収します。
+- **M21 Kaze 製ランタイム**: `src/runtime.c` を使わず、Kaze で書いた `selfhost/runtime/runtime.kz` を直接アセンブル・リンクします（`gcc` 不要）。
+- **M22 Kaze 製アセンブラ**: `selfhost/asm_x64.kz` + `selfhost/elf_obj.kz` が x86_64 機械語をエンコードし ELF64 `.o` を直接出力します（`as` 不要）。
+- **M23 Kaze 製リンカ**: `selfhost/linker.kz` が複数の `.o` を結合して ELF64 実行ファイルを直接出力します（`ld` 不要）。
+
+これにより Stage 1（`kaze1`）以降は `gcc` / `cc` / `clang` / `as` / `ld` / `lld` と `src/runtime.c` に一切依存せず、Kaze 製コンパイラ・ランタイム・アセンブラ・リンカだけでビルド・実行できます。
 
 ```bash
-# Stage 0 -> Stage 1
+# Stage 0 -> Stage 1（Stage 0 は Rust 版 kaze。既定の C バックエンド + gcc でビルド）
 ./target/debug/kaze selfhost/main.kz -o kaze1
 
-# Stage 1 -> Stage 2（自己コンパイル）
+# Stage 1 -> Stage 2（自己コンパイル。gcc / as / ld を使わず Kaze 製ツールチェーンで完結）
 ./kaze1 selfhost/main.kz -o kaze2
 
-# 固定点確認（Stage 1 と Stage 2 の生成アセンブリが完全一致）
-./kaze1 selfhost/main.kz --emit-asm > stage1.s
-./kaze2 selfhost/main.kz --emit-asm > stage2.s
-cmp stage1.s stage2.s
+# Stage 2 -> Stage 3（完全セルフホスト固定点確認）
+./kaze2 selfhost/main.kz -o kaze3
 
-# Stage 2（Kaze 製コンパイラ自身）で hibiki をビルド
-KAZE_BIN=./kaze2 bash hibiki/build.sh
+# Stage 2 と Stage 3 の ELF 実行ファイル自体がバイト完全一致
+cmp kaze2 kaze3
 ```
 
-`--dump-tokens` / `--dump-ast` / `--emit-asm` / `-o <output>` / `-l <lib>` / `--c-file <path.c>` / `--pkg-config <pkg>` に対応しています（`runtime.c` は既定で `src/runtime.c`、環境変数 `KAZE_RUNTIME_C` で上書き可能）。
+`--dump-tokens` / `--dump-ast` / `--emit-asm` / `--emit-obj <path>` / `--emit-runtime` / `-o <output>` / `-l <lib>` / `--c-file <path.c>` / `--pkg-config <pkg>` に対応しています。ランタイムは既定で `selfhost/runtime/runtime.kz`（環境変数 `KAZE_RUNTIME_KZ` で上書き可能）。`--c-file` を伴う FFI ビルドのみ、C ソースのオブジェクト化に `cc -c`、リンクに `ld` を使います。
 
 ### C プリプロセッサ（M16a）
 
@@ -287,7 +291,7 @@ main() {
 
 - クエリ組み込みは `c_const("N")`（`#define` のオブジェクト形式マクロを先に、無ければ `enum` の列挙子）、`c_sizeof("T")`（`sizeof(T)`）、`c_alignof("T")`（`__alignof__(T)`）、`c_offsetof("T", "m")`（`offsetof(T, m)`）、`c_member_size("T", "m")`（メンバー `m` の型のバイト数。配列は全体）の 5 個です。引数は文字列リテラルだけで、型名とメンバーのパスの文法は `--layout` と同一です。
 - 値は sema の前に整数リテラルへ畳み込まれるため、式の中のどこにでも書けて、生成コード・ABI・ランタイムは変わりません。
-- トップレベルの `cinclude` の探索は `-I` だけです（`use` と違って `.kz` ファイルの隣は見ません）。既定のパスは無いので、`stddef.h` などを直接 `cinclude` するときは `$(gcc -print-file-name=include)` も `-I` で渡します。一方、ヘッダの内側の `#include` が引く gcc 内蔵ヘッダ（`stdbool.h` など）は、前処理の探索列の末尾に gcc の include ディレクトリを補って解決します。この補完は `-I` の先頭解決を変えず、`--preprocess` には適用されません（`--preprocess` は渡した `-I` だけで解決します）。`--pkg-config` はリンクだけに使うため、cflags の `-I` は cinclude の探索には届きません。`-D NAME` は `NAME` を `1` と定義し（`-D NAME=value` は `#define NAME value` と同じ）、`wlr/types/*` には `-D WLR_USE_UNSTABLE` が要ります。
+- トップレベルの `cinclude` の探索は `-I` だけです（`use` と違って `.kz` ファイルの隣は見ません）。既定のパスは無いので、`stddef.h` などを直接 `cinclude` するときは `$(gcc -print-file-name=include)` も `-I` で渡します。一方、ヘッダの内側の `#include` が引く gcc 内蔵ヘッダ（`stdbool.h` など）は、前処理の探索列の末尾に gcc の include ディレクトリを補って解決します。この補完は `-I` の先頭解決を変えず、`--preprocess` には適用されません（`--preprocess` は渡した `-I` だけで解決します）。`--pkg-config` の cflags は `--c-file` の C ソースを `cc -c` するときだけに渡し、cinclude の探索やヘッダの前処理には届きません。`-D NAME` は `NAME` を `1` と定義し（`-D NAME=value` は `#define NAME value` と同じ）、`wlr/types/*` には `-D WLR_USE_UNSTABLE` が要ります。
 - 同じヘッダの重複は C の `#include` と同じくインクルードガードと `#pragma once` で 1 回だけ読みます。ガードを持たないヘッダは C と同じく 2 回処理され、マクロの状態も C と同じように変わります。ヘッダのキャッシュは行いません。
 - `#include_next` は、そのヘッダを解決したときの `-I` の位置 + 1 から探索します（gcc と同じ）。`cinclude` 自身の探索は `-I` の先頭からです。
 - 関数のパラメータ上限は System V AMD64 のレジスタ渡しの範囲に合わせ、整数系（`int` / `bool` / `str` / `ptr`）が 6 個、`float` が 8 個までです。7 個以上の整数引数（スタック渡しが必要な形）は未対応で、`too many integer parameters (at most 6)` などの位置付きエラーになります。
@@ -297,7 +301,7 @@ main() {
 
 ## Wayland コンポジタ `hibiki`
 
-Kaze で 100% 実装した Wayland タイリングコンポジタ `hibiki`（`wlroots-0.19` + `scenefx-0.4`）は別リポジトリ（`../hibiki`）に分離しています。
+Kaze で 100% 実装した Wayland タイリングコンポジタ `hibiki`（`wlroots-0.19` + `scenefx-0.4`）は別リポジトリ（`../hibiki`）に分離しています。このリポジトリの `hibiki/` に残るのは、凍結済みの `tests/m16d_glue.rs` が読み取る `hibiki/wlr_glue.kz` のみです。
 
 ## ベンチマーク
 

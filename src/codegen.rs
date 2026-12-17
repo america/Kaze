@@ -288,6 +288,12 @@ impl<'a> Generator<'a> {
         writeln!(self.out, "  mov rbp, rsp").unwrap();
         // Preserve the process arguments so `args()` works from any function.
         writeln!(self.out, "  call kaze_init_args").unwrap();
+        // Register every global slot as a GC root; conservative stack scanning
+        // cannot see `.data` slots on its own.
+        for index in 0..self.global_slots.len() {
+            writeln!(self.out, "  lea rdi, [rip + kaze_g_{}]", index).unwrap();
+            writeln!(self.out, "  call kaze_gc_add_root").unwrap();
+        }
         writeln!(self.out, "  call {}", symbol_name("main")).unwrap();
         writeln!(self.out, "  mov rsp, rbp").unwrap();
         writeln!(self.out, "  pop rbp").unwrap();
@@ -1167,6 +1173,14 @@ impl<'a> Generator<'a> {
                 writeln!(self.out, "  add rax, rdi").unwrap();
                 Type::Ptr
             }
+            "str_as_ptr" => {
+                self.gen_expr_expected(&args[0], Some(&Type::Str), scopes);
+                Type::Ptr
+            }
+            "ptr_as_str" => {
+                self.gen_expr_expected(&args[0], Some(&Type::Ptr), scopes);
+                Type::Str
+            }
             "json_get" => {
                 self.gen_expr(&args[0], scopes);
                 self.push_rax();
@@ -1500,6 +1514,28 @@ impl<'a> Generator<'a> {
         writeln!(self.out, ".text").unwrap();
         self.out.push_str(
             r#"
+.globl kaze_gc_current_sp
+kaze_gc_current_sp:
+  mov rax, rsp
+  ret
+.globl kaze_gc_scan_regs_and_stack
+kaze_gc_scan_regs_and_stack:
+  push rbx
+  push rbp
+  push r12
+  push r13
+  push r14
+  push r15
+  mov rax, rdi
+  mov rdi, rsp
+  sub rsp, 8
+  call rax
+  add rsp, 56
+  ret
+.globl kaze_float_to_int_asm
+kaze_float_to_int_asm:
+  cvttsd2si rax, xmm0
+  ret
 .Lkaze_str_concat:
   push rbp
   mov rbp, rsp
@@ -1518,7 +1554,7 @@ impl<'a> Generator<'a> {
   call strlen@PLT
   mov r14, rax
   lea rdi, [r13 + r14 + 1]
-  call malloc@PLT
+  call kaze_alloc_atomic@PLT
   mov r15, rax
   mov rdi, r15
   mov rsi, rbx
@@ -1545,7 +1581,7 @@ impl<'a> Generator<'a> {
   push r12
   mov r12, rdi
   mov edi, 32
-  call malloc@PLT
+  call kaze_alloc_atomic@PLT
   mov rbx, rax
   mov rdi, rbx
   mov esi, 32

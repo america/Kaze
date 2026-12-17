@@ -1,4 +1,4 @@
-// M11 sample: float (64bit double), function pointers (fn_ptr) and memory freeing
+// M11 sample: float (64bit double), function pointers (fn_ptr) and packs
 pack Vec2 {
     x: float
     y: float
@@ -38,9 +38,5 @@ main() {
     p = fn_ptr(scale)
     print(p != null)
 
-    // メモリ解放（浅い解放、NULL は安全に無視）
-    free_list(xs)
-    free_map(m)
-    free_pack(v)
     print("done")
 }

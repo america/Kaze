@@ -1,0 +1,390 @@
+// Conservative mark & sweep GC, implemented without external GC libraries.
+
+kaze_gc_head: ptr = null
+kaze_gc_bytes: int = 0
+kaze_gc_threshold: int = 4194304
+kaze_gc_stack_bottom: int = 0
+kaze_gc_roots: ptr = null
+kaze_gc_root_count: int = 0
+kaze_gc_root_cap: int = 0
+kaze_gc_state_ready: bool = false
+kaze_gc_table: ptr = null
+kaze_gc_table_count: int = 0
+kaze_gc_table_cap: int = 0
+kaze_gc_mark: ptr = null
+kaze_gc_mark_count: int = 0
+kaze_gc_mark_cap: int = 0
+kaze_gc_pause_depth: int = 0
+
+kaze_gc_header_size() int {
+    return 32
+}
+
+kaze_gc_flag_marked() int {
+    return 1
+}
+
+kaze_gc_flag_atomic() int {
+    return 2
+}
+
+kaze_gc_initial_threshold() int {
+    return 4194304
+}
+
+kaze_rt_gc_payload(header: ptr) ptr {
+    return ptr_add(header, 32)
+}
+
+kaze_rt_gc_table_reserve(needed: int) {
+    if needed <= kaze_gc_table_cap {
+        return
+    }
+    cap = kaze_gc_table_cap
+    if cap == 0 {
+        cap = 256
+    }
+    while cap < needed {
+        cap = cap * 2
+    }
+    grown = c_realloc(kaze_gc_table, cap * 8)
+    if grown == null {
+        kaze_fail("out of memory")
+    }
+    kaze_gc_table = grown
+    kaze_gc_table_cap = cap
+}
+
+kaze_rt_gc_mark_reserve(needed: int) {
+    if needed <= kaze_gc_mark_cap {
+        return
+    }
+    cap = kaze_gc_mark_cap
+    if cap == 0 {
+        cap = 256
+    }
+    while cap < needed {
+        cap = cap * 2
+    }
+    grown = c_realloc(kaze_gc_mark, cap * 8)
+    if grown == null {
+        kaze_fail("out of memory")
+    }
+    kaze_gc_mark = grown
+    kaze_gc_mark_cap = cap
+}
+
+kaze_rt_gc_table_get(index: int) ptr {
+    return load_ptr(ptr_add(kaze_gc_table, index * 8))
+}
+
+kaze_rt_gc_table_set(index: int, value: ptr) {
+    store_ptr(ptr_add(kaze_gc_table, index * 8), value)
+}
+
+kaze_rt_gc_sort(lo: int, hi: int) {
+    if lo >= hi {
+        return
+    }
+    i = lo
+    j = hi
+    mid = (lo + hi) / 2
+    pivot_header = kaze_rt_gc_table_get(mid)
+    pivot = to_int(kaze_rt_gc_payload(pivot_header))
+    while i <= j {
+        while to_int(kaze_rt_gc_payload(kaze_rt_gc_table_get(i))) < pivot {
+            i = i + 1
+        }
+        while to_int(kaze_rt_gc_payload(kaze_rt_gc_table_get(j))) > pivot {
+            j = j - 1
+        }
+        if i <= j {
+            left = kaze_rt_gc_table_get(i)
+            right = kaze_rt_gc_table_get(j)
+            kaze_rt_gc_table_set(i, right)
+            kaze_rt_gc_table_set(j, left)
+            i = i + 1
+            j = j - 1
+        }
+    }
+    if lo < j {
+        kaze_rt_gc_sort(lo, j)
+    }
+    if i < hi {
+        kaze_rt_gc_sort(i, hi)
+    }
+}
+
+kaze_rt_gc_build_table() {
+    count = 0
+    header = kaze_gc_head
+    while header != null {
+        count = count + 1
+        header = load_ptr(header)
+    }
+    kaze_rt_gc_table_reserve(count)
+    index = 0
+    header = kaze_gc_head
+    while header != null {
+        kaze_rt_gc_table_set(index, header)
+        index = index + 1
+        header = load_ptr(header)
+    }
+    kaze_gc_table_count = index
+    if index > 1 {
+        kaze_rt_gc_sort(0, index - 1)
+    }
+}
+
+kaze_rt_gc_find(value: int) ptr {
+    if value < 4096 or kaze_gc_table_count == 0 {
+        return null
+    }
+    low = 0
+    high = kaze_gc_table_count
+    while low < high {
+        middle = low + (high - low) / 2
+        header = kaze_rt_gc_table_get(middle)
+        start = to_int(header) + 32
+        if start <= value {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low == 0 {
+        return null
+    }
+    header = kaze_rt_gc_table_get(low - 1)
+    start = to_int(header) + 32
+    size = load_i64(ptr_add(header, 8))
+    if value - start < size {
+        return header
+    }
+    return null
+}
+
+kaze_rt_gc_mark_header(header: ptr) {
+    flag_addr = ptr_add(header, 16)
+    flags = load_i32(flag_addr)
+    if (flags & 1) != 0 {
+        return
+    }
+    store_i32(flag_addr, flags | 1)
+    kaze_rt_gc_mark_reserve(kaze_gc_mark_count + 1)
+    store_ptr(ptr_add(kaze_gc_mark, kaze_gc_mark_count * 8), header)
+    kaze_gc_mark_count = kaze_gc_mark_count + 1
+}
+
+kaze_rt_gc_mark_value(value: int) {
+    if value < 4096 {
+        return
+    }
+    header = kaze_rt_gc_find(value)
+    if header != null {
+        kaze_rt_gc_mark_header(header)
+    }
+}
+
+kaze_rt_gc_scan_cb(sp: int) {
+    bottom = kaze_gc_stack_bottom
+    if bottom <= sp {
+        return
+    }
+    word = sp - (sp % 8)
+    while word + 8 <= bottom {
+        value = load_i64(to_ptr(word))
+        kaze_rt_gc_mark_value(value)
+        word = word + 8
+    }
+}
+
+kaze_gc_collect() {
+    kaze_rt_gc_build_table()
+    kaze_gc_mark_count = 0
+    kaze_gc_scan_regs_and_stack(fn_ptr(kaze_rt_gc_scan_cb))
+
+    i = 0
+    while i < kaze_gc_root_count {
+        slot = load_ptr(ptr_add(kaze_gc_roots, i * 8))
+        kaze_rt_gc_mark_value(to_int(load_ptr(slot)))
+        i = i + 1
+    }
+
+    while kaze_gc_mark_count > 0 {
+        kaze_gc_mark_count = kaze_gc_mark_count - 1
+        header = load_ptr(ptr_add(kaze_gc_mark, kaze_gc_mark_count * 8))
+        flags = load_i32(ptr_add(header, 16))
+        if (flags & 2) == 0 {
+            size = load_i64(ptr_add(header, 8))
+            words = size / 8
+            base = ptr_add(header, 32)
+            j = 0
+            while j < words {
+                kaze_rt_gc_mark_value(load_i64(ptr_add(base, j * 8)))
+                j = j + 1
+            }
+        }
+    }
+
+    live = 0
+    prev = null
+    current = kaze_gc_head
+    while current != null {
+        next = load_ptr(current)
+        flag_addr = ptr_add(current, 16)
+        flags = load_i32(flag_addr)
+        if (flags & 1) != 0 {
+            store_i32(flag_addr, flags & 2)
+            live = live + load_i64(ptr_add(current, 8))
+            prev = current
+        } else {
+            if prev == null {
+                kaze_gc_head = next
+            } else {
+                store_ptr(prev, next)
+            }
+            c_free(current)
+        }
+        current = next
+    }
+    kaze_gc_table_count = 0
+    kaze_gc_bytes = live
+    threshold = live * 2
+    if threshold < 4194304 {
+        threshold = 4194304
+    }
+    kaze_gc_threshold = threshold
+}
+
+kaze_rt_gc_allocate(size: int, flags: int) ptr {
+    if size <= 0 {
+        size = 1
+    }
+    if kaze_gc_stack_bottom == 0 {
+        kaze_gc_stack_bottom = kaze_gc_current_sp() + 256
+    }
+    if kaze_gc_pause_depth == 0 and kaze_gc_bytes >= kaze_gc_threshold {
+        kaze_gc_collect()
+    }
+    if size > 1000000000000000000 {
+        kaze_fail("out of memory")
+    }
+    header = c_malloc(size + 32)
+    if header == null {
+        kaze_fail("out of memory")
+    }
+    store_ptr(header, kaze_gc_head)
+    store_i64(ptr_add(header, 8), size)
+    store_i32(ptr_add(header, 16), flags)
+    store_i32(ptr_add(header, 20), 0)
+    store_i64(ptr_add(header, 24), 0)
+    kaze_gc_head = header
+    kaze_gc_bytes = kaze_gc_bytes + size
+    payload = ptr_add(header, 32)
+    c_memset(payload, 0, size)
+    return payload
+}
+
+kaze_alloc(size: int) ptr {
+    return kaze_rt_gc_allocate(size, 0)
+}
+
+kaze_alloc_atomic(size: int) ptr {
+    return kaze_rt_gc_allocate(size, 2)
+}
+
+kaze_rt_gc_release(header: ptr) {
+    link = kaze_gc_head
+    prev = null
+    while link != null {
+        if link == header {
+            next = load_ptr(link)
+            if prev == null {
+                kaze_gc_head = next
+            } else {
+                store_ptr(prev, next)
+            }
+            size = load_i64(ptr_add(header, 8))
+            if kaze_gc_bytes >= size {
+                kaze_gc_bytes = kaze_gc_bytes - size
+            }
+            c_free(header)
+            return
+        }
+        prev = link
+        link = load_ptr(link)
+    }
+}
+
+kaze_realloc(pointer: ptr, size: int) ptr {
+    if pointer == null {
+        return kaze_alloc(size)
+    }
+    if size <= 0 {
+        size = 1
+    }
+    header = ptr_add(pointer, -32)
+    flags = load_i32(ptr_add(header, 16)) & 2
+    old_size = load_i64(ptr_add(header, 8))
+    kaze_gc_pause_depth = kaze_gc_pause_depth + 1
+    fresh = null
+    if flags != 0 {
+        fresh = kaze_alloc_atomic(size)
+    } else {
+        fresh = kaze_alloc(size)
+    }
+    copy = old_size
+    if size < copy {
+        copy = size
+    }
+    if copy > 0 {
+        c_memcpy(fresh, pointer, copy)
+    }
+    kaze_rt_gc_release(header)
+    kaze_gc_pause_depth = kaze_gc_pause_depth - 1
+    return fresh
+}
+
+kaze_gc_add_root(address: ptr) {
+    if address == null {
+        return
+    }
+    if kaze_gc_root_count == kaze_gc_root_cap {
+        cap = kaze_gc_root_cap
+        if cap == 0 {
+            cap = 32
+        } else {
+            cap = cap * 2
+        }
+        grown = c_realloc(kaze_gc_roots, cap * 8)
+        if grown == null {
+            kaze_fail("out of memory")
+        }
+        kaze_gc_roots = grown
+        kaze_gc_root_cap = cap
+    }
+    store_ptr(ptr_add(kaze_gc_roots, kaze_gc_root_count * 8), address)
+    kaze_gc_root_count = kaze_gc_root_count + 1
+}
+
+kaze_list_free(handle: ptr) {
+    return
+}
+
+kaze_map_free(handle: ptr) {
+    return
+}
+
+kaze_pack_free(handle: ptr) {
+    return
+}
+
+kaze_pack_new(field_count: int) ptr {
+    count = field_count
+    if count <= 0 {
+        count = 1
+    }
+    allocated = kaze_alloc(count * 8)
+    return allocated
+}

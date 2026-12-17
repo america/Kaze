@@ -296,6 +296,8 @@ static inline uint64_t kaze_cgen_bits_from_double(double value) {
 }
 
 void kaze_init_args(int argc, char **argv);
+void kaze_gc_add_root(void *address);
+void kaze_gc_collect(void);
 __attribute__((noreturn)) void kaze_div_trap(void);
 
 void kaze_print_int(int64_t value);
@@ -421,6 +423,13 @@ impl<'a> Generator<'a> {
     fn gen_main_wrapper(&mut self) {
         writeln!(self.out, "int main(int argc, char **argv) {{").unwrap();
         writeln!(self.out, "  kaze_init_args(argc, argv);").unwrap();
+        // Global slots live outside the stack; register each as a GC root.
+        let mut global_names: Vec<String> =
+            self.globals.values().map(|binding| binding.c_name.clone()).collect();
+        global_names.sort();
+        for name in &global_names {
+            writeln!(self.out, "  kaze_gc_add_root((void *)&{});", name).unwrap();
+        }
         writeln!(self.out, "  return (int)kaze_fn_main();").unwrap();
         writeln!(self.out, "}}").unwrap();
     }
@@ -1587,6 +1596,14 @@ impl<'a> Generator<'a> {
                     pointer, offset
                 );
                 (self.emit_temp(&Type::Ptr, &call), Type::Ptr)
+            }
+            "str_as_ptr" => {
+                let (value, _) = self.gen_expr_expected(&args[0], Some(&Type::Str));
+                (value, Type::Ptr)
+            }
+            "ptr_as_str" => {
+                let (value, _) = self.gen_expr_expected(&args[0], Some(&Type::Ptr));
+                (value, Type::Str)
             }
             "free_list" | "free_map" | "free_pack" => {
                 let (value, _) = self.gen_expr(&args[0]);

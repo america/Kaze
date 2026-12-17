@@ -1,0 +1,287 @@
+// Strings and scalar conversions.
+
+kaze_rt_is_space(c: int) bool {
+    return c == 32 or c == 9 or c == 13 or c == 10
+}
+
+kaze_rt_strdup(text: str) str {
+    length = c_strlen(text)
+    copy = kaze_alloc_atomic(length + 1)
+    c_memcpy(copy, str_as_ptr(text), length + 1)
+    return ptr_as_str(copy)
+}
+
+kaze_rt_invalid_integer(text: str) {
+    kaze_write_cstr(2, "kaze: invalid integer: '")
+    kaze_write_cstr(2, text)
+    kaze_write_cstr(2, "'\n")
+    c_exit(1)
+}
+
+kaze_rt_invalid_float(text: str) {
+    kaze_write_cstr(2, "kaze: invalid float: '")
+    kaze_write_cstr(2, text)
+    kaze_write_cstr(2, "'\n")
+    c_exit(1)
+}
+
+kaze_str_len(text: str) int {
+    return c_strlen(text)
+}
+
+kaze_str_contains(text: str, needle: str) int {
+    if c_strstr(text, needle) != null {
+        return 1
+    }
+    return 0
+}
+
+kaze_str_eq(left: str, right: str) int {
+    if c_strcmp(left, right) == 0 {
+        return 1
+    }
+    return 0
+}
+
+kaze_str_concat(left: str, right: str) str {
+    left_length = c_strlen(left)
+    right_length = c_strlen(right)
+    result = kaze_alloc_atomic(left_length + right_length + 1)
+    c_memcpy(result, str_as_ptr(left), left_length)
+    c_memcpy(ptr_add(result, left_length), str_as_ptr(right), right_length + 1)
+    return ptr_as_str(result)
+}
+
+kaze_int_to_str(value: int) str {
+    buffer = kaze_alloc_atomic(32)
+    if value == 0 {
+        store_u8(buffer, 48)
+        store_u8(ptr_add(buffer, 1), 0)
+        return ptr_as_str(buffer)
+    }
+    length = 0
+    v = value
+    negative = v < 0
+    while v != 0 {
+        digit = v % 10
+        if digit < 0 {
+            digit = 0 - digit
+        }
+        store_u8(ptr_add(buffer, length), 48 + digit)
+        length = length + 1
+        v = v / 10
+    }
+    if negative {
+        store_u8(ptr_add(buffer, length), 45)
+        length = length + 1
+    }
+    store_u8(ptr_add(buffer, length), 0)
+    i = 0
+    j = length - 1
+    while i < j {
+        a = load_u8(ptr_add(buffer, i))
+        b = load_u8(ptr_add(buffer, j))
+        store_u8(ptr_add(buffer, i), b)
+        store_u8(ptr_add(buffer, j), a)
+        i = i + 1
+        j = j - 1
+    }
+    return ptr_as_str(buffer)
+}
+
+kaze_trim(text: str) str {
+    p = str_as_ptr(text)
+    total = c_strlen(text)
+    start = 0
+    while start < total and kaze_rt_is_space(load_u8(ptr_add(p, start))) {
+        start = start + 1
+    }
+    stop = total
+    while stop > start and kaze_rt_is_space(load_u8(ptr_add(p, stop - 1))) {
+        stop = stop - 1
+    }
+    length = stop - start
+    result = kaze_alloc_atomic(length + 1)
+    if length > 0 {
+        c_memcpy(result, ptr_add(p, start), length)
+    }
+    store_u8(ptr_add(result, length), 0)
+    return ptr_as_str(result)
+}
+
+kaze_starts_with(text: str, prefix: str) int {
+    length = c_strlen(prefix)
+    if c_strncmp(text, prefix, length) == 0 {
+        return 1
+    }
+    return 0
+}
+
+kaze_ends_with(text: str, suffix: str) int {
+    text_length = c_strlen(text)
+    suffix_length = c_strlen(suffix)
+    if suffix_length > text_length {
+        return 0
+    }
+    p = ptr_add(str_as_ptr(text), text_length - suffix_length)
+    if c_strcmp(ptr_as_str(p), suffix) == 0 {
+        return 1
+    }
+    return 0
+}
+
+kaze_replace(text: str, from: str, to: str) str {
+    from_length = c_strlen(from)
+    if from_length == 0 {
+        return kaze_rt_strdup(text)
+    }
+    to_length = c_strlen(to)
+    text_length = c_strlen(text)
+    count = 0
+    cursor = str_as_ptr(text)
+    while true {
+        match = c_strstr(ptr_as_str(cursor), from)
+        if match == null {
+            break
+        }
+        count = count + 1
+        cursor = ptr_add(match, from_length)
+    }
+    result_length = text_length + count * (to_length - from_length)
+    result = kaze_alloc_atomic(result_length + 1)
+    out = result
+    cursor = str_as_ptr(text)
+    while true {
+        match = c_strstr(ptr_as_str(cursor), from)
+        if match == null {
+            break
+        }
+        prefix_length = to_int(match) - to_int(cursor)
+        if prefix_length > 0 {
+            c_memcpy(out, cursor, prefix_length)
+            out = ptr_add(out, prefix_length)
+        }
+        if to_length > 0 {
+            c_memcpy(out, str_as_ptr(to), to_length)
+            out = ptr_add(out, to_length)
+        }
+        cursor = ptr_add(match, from_length)
+    }
+    tail_length = c_strlen(ptr_as_str(cursor))
+    c_memcpy(out, cursor, tail_length + 1)
+    return ptr_as_str(result)
+}
+
+kaze_split(text: str, separator: str) ptr {
+    list = kaze_list_new(4)
+    separator_length = c_strlen(separator)
+    if separator_length == 0 {
+        kaze_list_push(list, to_int(str_as_ptr(kaze_rt_strdup(text))))
+        return list
+    }
+    start = str_as_ptr(text)
+    while true {
+        match = c_strstr(ptr_as_str(start), separator)
+        if match == null {
+            break
+        }
+        length = to_int(match) - to_int(start)
+        piece = kaze_alloc_atomic(length + 1)
+        if length > 0 {
+            c_memcpy(piece, start, length)
+        }
+        store_u8(ptr_add(piece, length), 0)
+        kaze_list_push(list, to_int(piece))
+        start = ptr_add(match, separator_length)
+    }
+    rest = kaze_rt_strdup(ptr_as_str(start))
+    kaze_list_push(list, to_int(str_as_ptr(rest)))
+    return list
+}
+
+kaze_char_at(text: str, index: int) str {
+    length = c_strlen(text)
+    if index < 0 or index >= length {
+        kaze_fail("char_at index out of range")
+    }
+    result = kaze_alloc_atomic(2)
+    byte = load_u8(ptr_add(str_as_ptr(text), index))
+    store_u8(result, byte)
+    store_u8(ptr_add(result, 1), 0)
+    return ptr_as_str(result)
+}
+
+kaze_substr(text: str, start: int, length: int) str {
+    text_length = c_strlen(text)
+    if start < 0 or length < 0 or start > text_length or length > text_length - start {
+        kaze_fail("substr range out of bounds")
+    }
+    result = kaze_alloc_atomic(length + 1)
+    if length > 0 {
+        c_memcpy(result, ptr_add(str_as_ptr(text), start), length)
+    }
+    store_u8(ptr_add(result, length), 0)
+    return ptr_as_str(result)
+}
+
+kaze_to_int(text: str) int {
+    end_slot = kaze_alloc_atomic(8)
+    store_ptr(end_slot, null)
+    store_i32(c_errno_location(), 0)
+    value = c_strtoll(text, end_slot, 10)
+    if load_i32(c_errno_location()) != 0 {
+        kaze_rt_invalid_integer(text)
+        return 0
+    }
+    end = load_ptr(end_slot)
+    if end == str_as_ptr(text) {
+        kaze_rt_invalid_integer(text)
+        return 0
+    }
+    while load_u8(end) != 0 {
+        if not kaze_rt_is_space(load_u8(end)) {
+            kaze_rt_invalid_integer(text)
+            return 0
+        }
+        end = ptr_add(end, 1)
+    }
+    return value
+}
+
+kaze_float_to_str(value: float) str {
+    buffer = kaze_alloc_atomic(64)
+    c_gcvt(value, 6, buffer)
+    return ptr_as_str(buffer)
+}
+
+kaze_str_to_float(text: str) float {
+    end_slot = kaze_alloc_atomic(8)
+    store_ptr(end_slot, null)
+    store_i32(c_errno_location(), 0)
+    value = c_strtod(text, end_slot)
+    if load_i32(c_errno_location()) != 0 {
+        kaze_rt_invalid_float(text)
+        return 0.0
+    }
+    end = load_ptr(end_slot)
+    if end == str_as_ptr(text) {
+        kaze_rt_invalid_float(text)
+        return 0.0
+    }
+    while load_u8(end) != 0 {
+        if not kaze_rt_is_space(load_u8(end)) {
+            kaze_rt_invalid_float(text)
+            return 0.0
+        }
+        end = ptr_add(end, 1)
+    }
+    return value
+}
+
+kaze_int_to_float(value: int) float {
+    return kaze_str_to_float(kaze_int_to_str(value))
+}
+
+kaze_float_to_int(value: float) int {
+    return kaze_float_to_int_asm(value)
+}

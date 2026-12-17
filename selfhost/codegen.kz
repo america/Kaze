@@ -39,6 +39,7 @@ pack CgGen {
     cur_ret: str
     loops: [CgLoop]
     next_off: int
+    runtime_mode: bool
 }
 
 cg_effective_return(fn: FnDef) str {
@@ -87,8 +88,36 @@ cg_join_lines(lines: [str]) str {
     return current[0]
 }
 
-cg_symbol(name: str) str {
+cg_symbol(g: CgGen, name: str) str {
+    if g.runtime_mode and starts_with(name, "kaze_") {
+        return name
+    }
     return "kaze_fn_" + name
+}
+
+cg_global_prefix(g: CgGen) str {
+    if g.runtime_mode {
+        return "kaze_rt_g_"
+    }
+    return "kaze_g_"
+}
+
+cg_str_prefix(g: CgGen) str {
+    if g.runtime_mode {
+        return ".Lrt_str_"
+    }
+    return ".Lstr_"
+}
+
+cg_global_str_prefix(g: CgGen) str {
+    if g.runtime_mode {
+        return ".Lrt_gstr_"
+    }
+    return ".Lgstr_"
+}
+
+cg_global_str_label(g: CgGen, index: int) str {
+    return cg_global_str_prefix(g) + to_str(index)
 }
 
 cg_new_label(g: CgGen, prefix: str) str {
@@ -281,7 +310,7 @@ cg_escape(value: str) str {
     return escaped
 }
 
-cg_generate(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef]) str {
+cg_generate_impl(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef], runtime_mode: bool) str {
     g = CgGen {
         out: [],
         label: 0,
@@ -294,18 +323,29 @@ cg_generate(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [Glob
         globals: cg_build_globals(globals),
         cur_ret: "void",
         loops: [],
-        next_off: 0
+        next_off: 0,
+        runtime_mode: runtime_mode
     }
     cg_emit(g, ".intel_syntax noprefix")
     cg_emit(g, ".text")
     for fn in fns {
         cg_gen_function(g, fn)
     }
-    cg_emit_main_wrapper(g)
+    if not g.runtime_mode {
+        cg_emit_main_wrapper(g)
+    }
     cg_emit_globals(g)
     cg_emit_runtime(g)
     cg_emit_rodata(g)
     return cg_join_lines(g.out)
+}
+
+cg_generate(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef]) str {
+    return cg_generate_impl(packs, externs, fns, globals, false)
+}
+
+cg_generate_runtime(packs: [PackDef], externs: [ExternDef], fns: [FnDef], globals: [GlobDef]) str {
+    return cg_generate_impl(packs, externs, fns, globals, true)
 }
 
 cg_emit_globals(g: CgGen) {
@@ -317,9 +357,9 @@ cg_emit_globals(g: CgGen) {
     i = 0
     while i < len(g.globals) {
         glob = g.globals[i]
-        cg_emit(g, "kaze_g_" + to_str(i) + ":")
+        cg_emit(g, cg_global_prefix(g) + to_str(i) + ":")
         if glob.ty == "str" {
-            cg_emit(g, "  .quad .Lgstr_" + to_str(i))
+            cg_emit(g, "  .quad " + cg_global_str_label(g, i))
         } else if glob.ty == "float" {
             cg_emit(g, "  .double " + glob.init.str_val)
         } else if glob.ty == "bool" {
@@ -344,7 +384,7 @@ cg_gen_function(g: CgGen, fn: FnDef) {
     raw = total_slots * 8
     stack_size = ((raw + 15) / 16) * 16
 
-    symbol = cg_symbol(fn.name)
+    symbol = cg_symbol(g, fn.name)
     cg_emit(g, ".globl " + symbol)
     cg_emit(g, symbol + ":")
     cg_emit(g, "  push rbp")
@@ -436,7 +476,14 @@ cg_emit_main_wrapper(g: CgGen) {
     cg_emit(g, "  push rbp")
     cg_emit(g, "  mov rbp, rsp")
     cg_emit(g, "  call kaze_init_args")
-    cg_emit(g, "  call " + cg_symbol("main"))
+    // グローバル変数スロットを GC のルートとして登録する。
+    i = 0
+    while i < len(g.globals) {
+        cg_emit(g, "  lea rdi, [rip + " + cg_global_prefix(g) + to_str(i) + "]")
+        cg_emit(g, "  call kaze_gc_add_root")
+        i = i + 1
+    }
+    cg_emit(g, "  call " + cg_symbol(g, "main"))
     cg_emit(g, "  mov rsp, rbp")
     cg_emit(g, "  pop rbp")
     cg_emit(g, "  ret")
@@ -464,7 +511,7 @@ cg_gen_stmt(g: CgGen, stmt: Stmt, scopes: [map[str, CgVarSlot]]) {
             global_index = cg_global_index(stmt.name, g.globals)
             if global_index >= 0 {
                 cg_gen_expr(g, stmt.exprs[0], g.globals[global_index].ty, scopes)
-                cg_emit(g, "  mov [rip + kaze_g_" + to_str(global_index) + "], rax")
+                cg_emit(g, "  mov [rip + " + cg_global_prefix(g) + to_str(global_index) + "], rax")
             } else {
                 expr_ty = cg_gen_expr(g, stmt.exprs[0], "", scopes)
                 g.next_off = g.next_off + 1
@@ -476,35 +523,20 @@ cg_gen_stmt(g: CgGen, stmt: Stmt, scopes: [map[str, CgVarSlot]]) {
     } else if stmt.kind == "Print" {
         ty = cg_gen_expr(g, stmt.exprs[0], "", scopes)
         if ty == "int" {
-            cg_emit(g, "  mov rsi, rax")
-            cg_emit(g, "  lea rdi, [rip + .Lfmt_int]")
-            cg_emit(g, "  mov rax, 0")
-            cg_call(g, "printf@PLT")
+            cg_emit(g, "  mov rdi, rax")
+            cg_call(g, "kaze_print_int")
         } else if ty == "str" {
-            cg_emit(g, "  mov rsi, rax")
-            cg_emit(g, "  lea rdi, [rip + .Lfmt_str]")
-            cg_emit(g, "  mov rax, 0")
-            cg_call(g, "printf@PLT")
+            cg_emit(g, "  mov rdi, rax")
+            cg_call(g, "kaze_print_str")
         } else if ty == "ptr" {
-            cg_emit(g, "  mov rsi, rax")
-            cg_emit(g, "  lea rdi, [rip + .Lfmt_ptr]")
-            cg_emit(g, "  mov rax, 0")
-            cg_call(g, "printf@PLT")
+            cg_emit(g, "  mov rdi, rax")
+            cg_call(g, "kaze_print_ptr")
         } else if ty == "float" {
             cg_emit(g, "  movq xmm0, rax")
             cg_call(g, "kaze_print_float")
         } else if ty == "bool" {
-            false_label = cg_new_label(g, "Lbool_false")
-            end_label = cg_new_label(g, "Lbool_end")
-            cg_emit(g, "  cmp rax, 0")
-            cg_emit(g, "  je " + false_label)
-            cg_emit(g, "  lea rdi, [rip + .Ltrue]")
-            cg_emit(g, "  jmp " + end_label)
-            cg_emit(g, false_label + ":")
-            cg_emit(g, "  lea rdi, [rip + .Lfalse]")
-            cg_emit(g, end_label + ":")
-            cg_emit(g, "  mov rax, 0")
-            cg_call(g, "printf@PLT")
+            cg_emit(g, "  mov rdi, rax")
+            cg_call(g, "kaze_print_bool")
         }
     } else if stmt.kind == "Return" {
         if len(stmt.exprs) > 0 {
@@ -652,12 +684,12 @@ cg_gen_expr(g: CgGen, expr: Expr, expected: str, scopes: [map[str, CgVarSlot]]) 
         cg_emit(g, "  mov rax, 0")
         return "ptr"
     } else if expr.kind == "FnPtr" {
-        cg_emit(g, "  lea rax, [rip + " + cg_symbol(expr.name) + "]")
+        cg_emit(g, "  lea rax, [rip + " + cg_symbol(g, expr.name) + "]")
         return "ptr"
     } else if expr.kind == "Str" {
         id = len(g.strings)
         push(g.strings, expr.str_val)
-        cg_emit(g, "  lea rax, [rip + .Lstr_" + to_str(id) + "]")
+        cg_emit(g, "  lea rax, [rip + " + cg_str_prefix(g) + to_str(id) + "]")
         return "str"
     } else if expr.kind == "Bool" {
         if expr.bool_val {
@@ -674,7 +706,7 @@ cg_gen_expr(g: CgGen, expr: Expr, expected: str, scopes: [map[str, CgVarSlot]]) 
         }
         global_index = cg_global_index(expr.name, g.globals)
         if global_index >= 0 {
-            cg_emit(g, "  mov rax, [rip + kaze_g_" + to_str(global_index) + "]")
+            cg_emit(g, "  mov rax, [rip + " + cg_global_prefix(g) + to_str(global_index) + "]")
             return g.globals[global_index].ty
         }
         cg_emit(g, "  mov rax, [rbp - " + to_str(slot.offset) + "]")
@@ -1260,6 +1292,12 @@ cg_gen_call(g: CgGen, expr: Expr, scopes: [map[str, CgVarSlot]]) str {
         cg_pop_into(g, "rdi")
         cg_call(g, "kaze_substr")
         return "str"
+    } else if name == "str_as_ptr" {
+        cg_gen_expr(g, arglist[0], "str", scopes)
+        return "ptr"
+    } else if name == "ptr_as_str" {
+        cg_gen_expr(g, arglist[0], "ptr", scopes)
+        return "str"
     } else if name == "free_list" or name == "free_map" or name == "free_pack" {
         cg_gen_expr(g, arglist[0], "", scopes)
         cg_emit(g, "  mov rdi, rax")
@@ -1305,9 +1343,14 @@ cg_gen_call(g: CgGen, expr: Expr, scopes: [map[str, CgVarSlot]]) str {
         }
         j = j - 1
     }
-    target = cg_symbol(name)
+    target = cg_symbol(g, name)
     if has(g.extern_syms, name) {
-        target = g.extern_syms[name] + "@PLT"
+        cname = g.extern_syms[name]
+        if starts_with(cname, "kaze_") {
+            target = cname
+        } else {
+            target = cname + "@PLT"
+        }
     }
     cg_call(g, target)
     if sig.ret == "float" {
@@ -1324,6 +1367,34 @@ cg_emit_runtime(g: CgGen) {
     // cg_emit_globals may have switched to .data; the runtime helpers are
     // instructions, so switch back to .text before emitting them.
     cg_emit(g, ".text")
+    if g.runtime_mode {
+        cg_emit(g, ".globl kaze_gc_current_sp")
+    }
+    cg_emit(g, "kaze_gc_current_sp:")
+    cg_emit(g, "  mov rax, rsp")
+    cg_emit(g, "  ret")
+    if g.runtime_mode {
+        cg_emit(g, ".globl kaze_gc_scan_regs_and_stack")
+    }
+    cg_emit(g, "kaze_gc_scan_regs_and_stack:")
+    cg_emit(g, "  push rbx")
+    cg_emit(g, "  push rbp")
+    cg_emit(g, "  push r12")
+    cg_emit(g, "  push r13")
+    cg_emit(g, "  push r14")
+    cg_emit(g, "  push r15")
+    cg_emit(g, "  mov rax, rdi")
+    cg_emit(g, "  mov rdi, rsp")
+    cg_emit(g, "  sub rsp, 8")
+    cg_emit(g, "  call rax")
+    cg_emit(g, "  add rsp, 56")
+    cg_emit(g, "  ret")
+    if g.runtime_mode {
+        cg_emit(g, ".globl kaze_float_to_int_asm")
+    }
+    cg_emit(g, "kaze_float_to_int_asm:")
+    cg_emit(g, "  cvttsd2si rax, xmm0")
+    cg_emit(g, "  ret")
     cg_emit(g, ".Lkaze_str_concat:")
     cg_emit(g, "  push rbp")
     cg_emit(g, "  mov rbp, rsp")
@@ -1342,7 +1413,7 @@ cg_emit_runtime(g: CgGen) {
     cg_emit(g, "  call strlen@PLT")
     cg_emit(g, "  mov r14, rax")
     cg_emit(g, "  lea rdi, [r13 + r14 + 1]")
-    cg_emit(g, "  call malloc@PLT")
+    cg_emit(g, "  call kaze_alloc_atomic@PLT")
     cg_emit(g, "  mov r15, rax")
     cg_emit(g, "  mov rdi, r15")
     cg_emit(g, "  mov rsi, rbx")
@@ -1369,7 +1440,7 @@ cg_emit_runtime(g: CgGen) {
     cg_emit(g, "  push r12")
     cg_emit(g, "  mov r12, rdi")
     cg_emit(g, "  mov edi, 32")
-    cg_emit(g, "  call malloc@PLT")
+    cg_emit(g, "  call kaze_alloc_atomic@PLT")
     cg_emit(g, "  mov rbx, rax")
     cg_emit(g, "  mov rdi, rbx")
     cg_emit(g, "  mov esi, 32")
@@ -1408,14 +1479,14 @@ cg_emit_rodata(g: CgGen) {
     }
     i = 0
     while i < len(g.strings) {
-        cg_emit(g, ".Lstr_" + to_str(i) + ":")
+        cg_emit(g, cg_str_prefix(g) + to_str(i) + ":")
         cg_emit(g, "  .asciz \"" + cg_escape(g.strings[i]) + "\"")
         i = i + 1
     }
     i = 0
     while i < len(g.globals) {
         if g.globals[i].ty == "str" {
-            cg_emit(g, ".Lgstr_" + to_str(i) + ":")
+            cg_emit(g, cg_global_str_label(g, i) + ":")
             cg_emit(g, "  .asciz \"" + cg_escape(g.globals[i].init.str_val) + "\"")
         }
         i = i + 1

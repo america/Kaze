@@ -1,0 +1,556 @@
+// JSON parsing and map encoding.
+
+pack KazeRtJsonValue {
+    kind: int
+    start: ptr
+    stop: ptr
+    decoded: ptr
+}
+
+pack KazeRtBuf {
+    data: ptr
+    length: int
+    cap: int
+}
+
+kaze_rt_json_invalid() KazeRtJsonValue {
+    return KazeRtJsonValue { kind: -1, start: null, stop: null, decoded: null }
+}
+
+kaze_rt_json_skip_ws(p: ptr) ptr {
+    cur = p
+    while true {
+        c = load_u8(cur)
+        if c == 32 or c == 9 or c == 13 or c == 10 {
+            cur = ptr_add(cur, 1)
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+kaze_rt_json_hex_value(c: int) int {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 102 {
+        return c - 97 + 10
+    }
+    if c >= 65 and c <= 70 {
+        return c - 65 + 10
+    }
+    return -1
+}
+
+kaze_rt_json_utf8_encode(out: ptr, code: int) ptr {
+    if code <= 127 {
+        store_u8(out, code)
+        return ptr_add(out, 1)
+    }
+    if code <= 2047 {
+        store_u8(out, 192 | (code >> 6))
+        store_u8(ptr_add(out, 1), 128 | (code & 63))
+        return ptr_add(out, 2)
+    }
+    if code <= 65535 {
+        store_u8(out, 224 | (code >> 12))
+        store_u8(ptr_add(out, 1), 128 | ((code >> 6) & 63))
+        store_u8(ptr_add(out, 2), 128 | (code & 63))
+        return ptr_add(out, 3)
+    }
+    store_u8(out, 240 | (code >> 18))
+    store_u8(ptr_add(out, 1), 128 | ((code >> 12) & 63))
+    store_u8(ptr_add(out, 2), 128 | ((code >> 6) & 63))
+    store_u8(ptr_add(out, 3), 128 | (code & 63))
+    return ptr_add(out, 4)
+}
+
+kaze_rt_json_copy_range(start: ptr, stop: ptr) str {
+    length = to_int(stop) - to_int(start)
+    copy = kaze_alloc_atomic(length + 1)
+    if length > 0 {
+        c_memcpy(copy, start, length)
+    }
+    store_u8(ptr_add(copy, length), 0)
+    return ptr_as_str(copy)
+}
+
+kaze_rt_json_parse_string(p: ptr) KazeRtJsonValue {
+    if load_u8(p) != 34 {
+        return kaze_rt_json_invalid()
+    }
+    cur = ptr_add(p, 1)
+    remaining = c_strlen(ptr_as_str(cur))
+    buffer = kaze_alloc_atomic(remaining + 1)
+    out = buffer
+    while true {
+        c = load_u8(cur)
+        if c == 0 {
+            return kaze_rt_json_invalid()
+        }
+        if c == 34 {
+            cur = ptr_add(cur, 1)
+            store_u8(out, 0)
+            return KazeRtJsonValue { kind: 2, start: cur, stop: cur, decoded: buffer }
+        }
+        if c < 32 {
+            return kaze_rt_json_invalid()
+        }
+        if c == 92 {
+            cur = ptr_add(cur, 1)
+            e = load_u8(cur)
+            if e == 34 {
+                store_u8(out, 34)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 92 {
+                store_u8(out, 92)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 47 {
+                store_u8(out, 47)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 98 {
+                store_u8(out, 8)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 102 {
+                store_u8(out, 12)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 110 {
+                store_u8(out, 10)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 114 {
+                store_u8(out, 13)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 116 {
+                store_u8(out, 9)
+                out = ptr_add(out, 1)
+                cur = ptr_add(cur, 1)
+            } else if e == 117 {
+                h1 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 1)))
+                h2 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 2)))
+                h3 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 3)))
+                h4 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 4)))
+                if h1 < 0 or h2 < 0 or h3 < 0 or h4 < 0 {
+                    return kaze_rt_json_invalid()
+                }
+                code = (h1 << 12) | (h2 << 8) | (h3 << 4) | h4
+                cur = ptr_add(cur, 5)
+                if code >= 55296 and code <= 56319 {
+                    if load_u8(cur) != 92 or load_u8(ptr_add(cur, 1)) != 117 {
+                        return kaze_rt_json_invalid()
+                    }
+                    l1 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 2)))
+                    l2 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 3)))
+                    l3 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 4)))
+                    l4 = kaze_rt_json_hex_value(load_u8(ptr_add(cur, 5)))
+                    if l1 < 0 or l2 < 0 or l3 < 0 or l4 < 0 {
+                        return kaze_rt_json_invalid()
+                    }
+                    low = (l1 << 12) | (l2 << 8) | (l3 << 4) | l4
+                    if low < 56320 or low > 57343 {
+                        return kaze_rt_json_invalid()
+                    }
+                    code = 65536 + ((code - 55296) << 10) + (low - 56320)
+                    cur = ptr_add(cur, 6)
+                } else if code >= 56320 and code <= 57343 {
+                    return kaze_rt_json_invalid()
+                }
+                out = kaze_rt_json_utf8_encode(out, code)
+            } else {
+                return kaze_rt_json_invalid()
+            }
+        } else {
+            store_u8(out, c)
+            out = ptr_add(out, 1)
+            cur = ptr_add(cur, 1)
+        }
+    }
+    return kaze_rt_json_invalid()
+}
+
+kaze_rt_json_parse_number(p: ptr) KazeRtJsonValue {
+    start = p
+    cur = p
+    if load_u8(cur) == 45 {
+        cur = ptr_add(cur, 1)
+    }
+    c = load_u8(cur)
+    if c == 48 {
+        cur = ptr_add(cur, 1)
+    } else if c >= 49 and c <= 57 {
+        while true {
+            c = load_u8(cur)
+            if c < 48 or c > 57 {
+                break
+            }
+            cur = ptr_add(cur, 1)
+        }
+    } else {
+        return kaze_rt_json_invalid()
+    }
+    if load_u8(cur) == 46 {
+        cur = ptr_add(cur, 1)
+        c = load_u8(cur)
+        if c < 48 or c > 57 {
+            return kaze_rt_json_invalid()
+        }
+        while true {
+            c = load_u8(cur)
+            if c < 48 or c > 57 {
+                break
+            }
+            cur = ptr_add(cur, 1)
+        }
+    }
+    c = load_u8(cur)
+    if c == 101 or c == 69 {
+        cur = ptr_add(cur, 1)
+        c = load_u8(cur)
+        if c == 43 or c == 45 {
+            cur = ptr_add(cur, 1)
+        }
+        c = load_u8(cur)
+        if c < 48 or c > 57 {
+            return kaze_rt_json_invalid()
+        }
+        while true {
+            c = load_u8(cur)
+            if c < 48 or c > 57 {
+                break
+            }
+            cur = ptr_add(cur, 1)
+        }
+    }
+    return KazeRtJsonValue { kind: 3, start: start, stop: cur, decoded: null }
+}
+
+kaze_rt_json_parse_object(p: ptr) KazeRtJsonValue {
+    start = p
+    cur = ptr_add(p, 1)
+    cur = kaze_rt_json_skip_ws(cur)
+    if load_u8(cur) == 125 {
+        cur = ptr_add(cur, 1)
+        return KazeRtJsonValue { kind: 0, start: start, stop: cur, decoded: null }
+    }
+    while true {
+        key = kaze_rt_json_parse_string(cur)
+        if key.kind < 0 {
+            return kaze_rt_json_invalid()
+        }
+        cur = kaze_rt_json_skip_ws(key.stop)
+        if load_u8(cur) != 58 {
+            return kaze_rt_json_invalid()
+        }
+        cur = ptr_add(cur, 1)
+        value = kaze_rt_json_parse_value(cur)
+        if value.kind < 0 {
+            return kaze_rt_json_invalid()
+        }
+        cur = kaze_rt_json_skip_ws(value.stop)
+        c = load_u8(cur)
+        if c == 44 {
+            cur = kaze_rt_json_skip_ws(ptr_add(cur, 1))
+        } else if c == 125 {
+            cur = ptr_add(cur, 1)
+            break
+        } else {
+            return kaze_rt_json_invalid()
+        }
+    }
+    return KazeRtJsonValue { kind: 0, start: start, stop: cur, decoded: null }
+}
+
+kaze_rt_json_parse_array(p: ptr) KazeRtJsonValue {
+    start = p
+    cur = ptr_add(p, 1)
+    cur = kaze_rt_json_skip_ws(cur)
+    if load_u8(cur) == 93 {
+        cur = ptr_add(cur, 1)
+        return KazeRtJsonValue { kind: 1, start: start, stop: cur, decoded: null }
+    }
+    while true {
+        value = kaze_rt_json_parse_value(cur)
+        if value.kind < 0 {
+            return kaze_rt_json_invalid()
+        }
+        cur = kaze_rt_json_skip_ws(value.stop)
+        c = load_u8(cur)
+        if c == 44 {
+            cur = ptr_add(cur, 1)
+        } else if c == 93 {
+            cur = ptr_add(cur, 1)
+            break
+        } else {
+            return kaze_rt_json_invalid()
+        }
+    }
+    return KazeRtJsonValue { kind: 1, start: start, stop: cur, decoded: null }
+}
+
+kaze_rt_json_parse_value(p: ptr) KazeRtJsonValue {
+    cur = kaze_rt_json_skip_ws(p)
+    c = load_u8(cur)
+    if c == 123 {
+        return kaze_rt_json_parse_object(cur)
+    }
+    if c == 91 {
+        return kaze_rt_json_parse_array(cur)
+    }
+    if c == 34 {
+        value = kaze_rt_json_parse_string(cur)
+        if value.kind < 0 {
+            return kaze_rt_json_invalid()
+        }
+        return KazeRtJsonValue { kind: 2, start: cur, stop: value.stop, decoded: value.decoded }
+    }
+    if c == 116 {
+        if c_strncmp(ptr_as_str(cur), "true", 4) == 0 {
+            return KazeRtJsonValue { kind: 4, start: cur, stop: ptr_add(cur, 4), decoded: null }
+        }
+        return kaze_rt_json_invalid()
+    }
+    if c == 102 {
+        if c_strncmp(ptr_as_str(cur), "false", 5) == 0 {
+            return KazeRtJsonValue { kind: 5, start: cur, stop: ptr_add(cur, 5), decoded: null }
+        }
+        return kaze_rt_json_invalid()
+    }
+    if c == 110 {
+        if c_strncmp(ptr_as_str(cur), "null", 4) == 0 {
+            return KazeRtJsonValue { kind: 6, start: cur, stop: ptr_add(cur, 4), decoded: null }
+        }
+        return kaze_rt_json_invalid()
+    }
+    if c == 45 or (c >= 48 and c <= 57) {
+        return kaze_rt_json_parse_number(cur)
+    }
+    return kaze_rt_json_invalid()
+}
+
+kaze_rt_json_parse_document(json: str) KazeRtJsonValue {
+    root = kaze_rt_json_parse_value(str_as_ptr(json))
+    if root.kind < 0 {
+        kaze_fail("invalid JSON")
+    }
+    cur = kaze_rt_json_skip_ws(root.stop)
+    if load_u8(cur) != 0 {
+        kaze_fail("invalid JSON")
+    }
+    return root
+}
+
+kaze_json_get(json: str, key: str) str {
+    root = kaze_rt_json_parse_document(json)
+    if root.kind != 0 {
+        kaze_fail("json_get expects a JSON object")
+    }
+    cur = kaze_rt_json_skip_ws(ptr_add(root.start, 1))
+    if load_u8(cur) == 125 {
+        kaze_fail("key not found")
+    }
+    while true {
+        key_value = kaze_rt_json_parse_string(cur)
+        if key_value.kind < 0 {
+            kaze_fail("invalid JSON")
+        }
+        cur = kaze_rt_json_skip_ws(key_value.stop)
+        if load_u8(cur) != 58 {
+            kaze_fail("invalid JSON")
+        }
+        cur = ptr_add(cur, 1)
+        value = kaze_rt_json_parse_value(cur)
+        if value.kind < 0 {
+            kaze_fail("invalid JSON")
+        }
+        if c_strcmp(ptr_as_str(key_value.decoded), key) == 0 {
+            if value.kind == 2 {
+                return ptr_as_str(value.decoded)
+            }
+            return kaze_rt_json_copy_range(value.start, value.stop)
+        }
+        cur = kaze_rt_json_skip_ws(value.stop)
+        c = load_u8(cur)
+        if c == 44 {
+            cur = kaze_rt_json_skip_ws(ptr_add(cur, 1))
+        } else if c == 125 {
+            break
+        } else {
+            kaze_fail("invalid JSON")
+        }
+    }
+    kaze_fail("key not found")
+    return ""
+}
+
+kaze_json_has(json: str, key: str) int {
+    root = kaze_rt_json_parse_document(json)
+    if root.kind != 0 {
+        kaze_fail("json_has expects a JSON object")
+    }
+    cur = kaze_rt_json_skip_ws(ptr_add(root.start, 1))
+    if load_u8(cur) == 125 {
+        return 0
+    }
+    while true {
+        key_value = kaze_rt_json_parse_string(cur)
+        if key_value.kind < 0 {
+            kaze_fail("invalid JSON")
+        }
+        cur = kaze_rt_json_skip_ws(key_value.stop)
+        if load_u8(cur) != 58 {
+            kaze_fail("invalid JSON")
+        }
+        cur = ptr_add(cur, 1)
+        value = kaze_rt_json_parse_value(cur)
+        if value.kind < 0 {
+            kaze_fail("invalid JSON")
+        }
+        if c_strcmp(ptr_as_str(key_value.decoded), key) == 0 {
+            return 1
+        }
+        cur = kaze_rt_json_skip_ws(value.stop)
+        c = load_u8(cur)
+        if c == 44 {
+            cur = kaze_rt_json_skip_ws(ptr_add(cur, 1))
+        } else if c == 125 {
+            break
+        } else {
+            kaze_fail("invalid JSON")
+        }
+    }
+    return 0
+}
+
+kaze_json_array(json: str) ptr {
+    root = kaze_rt_json_parse_document(json)
+    if root.kind != 1 {
+        kaze_fail("json_array expects a JSON array")
+    }
+    list = kaze_list_new(4)
+    cur = kaze_rt_json_skip_ws(ptr_add(root.start, 1))
+    if load_u8(cur) == 93 {
+        return list
+    }
+    while true {
+        value = kaze_rt_json_parse_value(cur)
+        if value.kind < 0 {
+            kaze_fail("invalid JSON")
+        }
+        if value.kind == 2 {
+            kaze_list_push(list, to_int(value.decoded))
+        } else {
+            text = kaze_rt_json_copy_range(value.start, value.stop)
+            kaze_list_push(list, to_int(str_as_ptr(text)))
+        }
+        cur = kaze_rt_json_skip_ws(value.stop)
+        c = load_u8(cur)
+        if c == 44 {
+            cur = ptr_add(cur, 1)
+        } else if c == 93 {
+            break
+        } else {
+            kaze_fail("invalid JSON")
+        }
+    }
+    return list
+}
+
+kaze_rt_json_buf_new() KazeRtBuf {
+    return KazeRtBuf { data: kaze_alloc_atomic(64), length: 0, cap: 64 }
+}
+
+kaze_rt_json_buf_append(buffer: KazeRtBuf, text: ptr, count: int) {
+    if count <= 0 {
+        return
+    }
+    length = buffer.length
+    capacity = buffer.cap
+    if length + count + 1 > capacity {
+        data = buffer.data
+        while length + count + 1 > capacity {
+            capacity = capacity * 2
+        }
+        data = kaze_realloc(data, capacity)
+        buffer.data = data
+        buffer.cap = capacity
+    }
+    c_memcpy(ptr_add(buffer.data, length), text, count)
+    buffer.length = length + count
+}
+
+kaze_rt_json_buf_append_str(buffer: KazeRtBuf, text: str) {
+    kaze_rt_json_buf_append(buffer, str_as_ptr(text), c_strlen(text))
+}
+
+kaze_rt_json_hex_digit(n: int) int {
+    if n < 10 {
+        return 48 + n
+    }
+    return 87 + n
+}
+
+kaze_rt_json_buf_append_escaped(buffer: KazeRtBuf, text: str) {
+    kaze_rt_json_buf_append_str(buffer, "\"")
+    p = str_as_ptr(text)
+    i = 0
+    while true {
+        c = load_u8(ptr_add(p, i))
+        if c == 0 {
+            break
+        }
+        if c == 34 {
+            kaze_rt_json_buf_append_str(buffer, "\\\"")
+        } else if c == 92 {
+            kaze_rt_json_buf_append_str(buffer, "\\\\")
+        } else if c == 10 {
+            kaze_rt_json_buf_append_str(buffer, "\\n")
+        } else if c == 13 {
+            kaze_rt_json_buf_append_str(buffer, "\\r")
+        } else if c == 9 {
+            kaze_rt_json_buf_append_str(buffer, "\\t")
+        } else if c < 32 {
+            escaped = kaze_alloc_atomic(8)
+            store_u8(escaped, 92)
+            store_u8(ptr_add(escaped, 1), 117)
+            store_u8(ptr_add(escaped, 2), 48)
+            store_u8(ptr_add(escaped, 3), 48)
+            store_u8(ptr_add(escaped, 4), kaze_rt_json_hex_digit(c >> 4))
+            store_u8(ptr_add(escaped, 5), kaze_rt_json_hex_digit(c & 15))
+            kaze_rt_json_buf_append(buffer, escaped, 6)
+        } else {
+            kaze_rt_json_buf_append(buffer, ptr_add(p, i), 1)
+        }
+        i = i + 1
+    }
+    kaze_rt_json_buf_append_str(buffer, "\"")
+}
+
+kaze_json_encode_map(handle: ptr) str {
+    length = load_i64(handle)
+    order = load_ptr(ptr_add(handle, 24))
+    buffer = kaze_rt_json_buf_new()
+    kaze_rt_json_buf_append_str(buffer, "{")
+    i = 0
+    while i < length {
+        if i > 0 {
+            kaze_rt_json_buf_append_str(buffer, ",")
+        }
+        entry = load_ptr(ptr_add(order, i * 8))
+        key = ptr_as_str(load_ptr(entry))
+        value = ptr_as_str(load_ptr(ptr_add(entry, 8)))
+        kaze_rt_json_buf_append_escaped(buffer, key)
+        kaze_rt_json_buf_append_str(buffer, ":")
+        kaze_rt_json_buf_append_escaped(buffer, value)
+        i = i + 1
+    }
+    kaze_rt_json_buf_append_str(buffer, "}")
+    store_u8(ptr_add(buffer.data, buffer.length), 0)
+    return ptr_as_str(buffer.data)
+}

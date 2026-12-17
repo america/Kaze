@@ -1,0 +1,947 @@
+// Kaze selfhost: static/dynamic ELF64 executable linker (M23).
+// Reads relocatable ELF64 .o files emitted by elf_obj.kz and writes an
+// ET_EXEC x86_64 dynamic executable without calling ld/as/gcc.
+
+extern "fopen" lk_fopen(path: str, mode: str) ptr
+extern "fseek" lk_fseek(stream: ptr, offset: int, whence: int) int
+extern "ftell" lk_ftell(stream: ptr) int
+extern "fread" lk_fread(dst: ptr, size: int, count: int, stream: ptr) int
+extern "fclose" lk_fclose(stream: ptr) int
+extern "chmod" lk_chmod(path: str, mode: int) int
+
+pack LkSym {
+    name: str
+    binding: int
+    sec_kind: int
+    value: int
+}
+
+pack LkRel {
+    sec_kind: int
+    off: int
+    sym: int
+    kind: int
+    addend: int
+}
+
+pack LkObj {
+    raw: ptr
+    file_size: int
+    syms: [LkSym]
+    rels: [LkRel]
+    text_src: int
+    text_size: int
+    rodata_src: int
+    rodata_size: int
+    data_src: int
+    data_size: int
+    text_base: int
+    rodata_base: int
+    data_base: int
+}
+
+pack LkDef {
+    obj: int
+    sec_kind: int
+    value: int
+}
+
+pack LkState {
+    gdefs: map[str, LkDef]
+    exts: [str]
+    ext_index: map[str, int]
+}
+
+pack LkLayout {
+    libs: [str]
+    lib_offs: [int]
+    hash_off: int
+    dynsym_off: int
+    dynstr_off: int
+    rela_off: int
+    plt_off: int
+    text_off: int
+    start_len: int
+    rodata_off: int
+    rx_end: int
+    rw_start: int
+    dynamic_off: int
+    dynamic_len: int
+    got_off: int
+    data_off: int
+    rw_end: int
+    dynstr_size: int
+    hash_size: int
+    dynsym_size: int
+    rela_size: int
+    plt_size: int
+    ext_offs: [int]
+}
+
+lk_error(message: str) {
+    eprint("kaze1: linker: " + message)
+    exit(1)
+}
+
+lk_align_up(value: int, alignment: int) int {
+    if alignment <= 1 {
+        return value
+    }
+    rem = value % alignment
+    if rem == 0 {
+        return value
+    }
+    return value + alignment - rem
+}
+
+lk_r16(p: ptr, off: int) int {
+    return load_u8(ptr_add(p, off)) + load_u8(ptr_add(p, off + 1)) * 256
+}
+
+lk_r32(p: ptr, off: int) int {
+    b0 = load_u8(ptr_add(p, off))
+    b1 = load_u8(ptr_add(p, off + 1))
+    b2 = load_u8(ptr_add(p, off + 2))
+    b3 = load_u8(ptr_add(p, off + 3))
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+lk_r64(p: ptr, off: int) int {
+    return load_i64(ptr_add(p, off))
+}
+
+lk_buf_u16(b: AsmBuf, value: int) {
+    asm_buf_u8(b, value & 255)
+    asm_buf_u8(b, (value >> 8) & 255)
+}
+
+lk_buf_add_str(b: AsmBuf, text: str) int {
+    off = b.length
+    p = str_as_ptr(text)
+    n = a_strlen(text)
+    i = 0
+    while i < n {
+        asm_buf_u8(b, load_u8(ptr_add(p, i)))
+        i = i + 1
+    }
+    asm_buf_u8(b, 0)
+    return off
+}
+
+lk_buf_add_raw_str(b: AsmBuf, text: str) {
+    p = str_as_ptr(text)
+    n = a_strlen(text)
+    i = 0
+    while i < n {
+        asm_buf_u8(b, load_u8(ptr_add(p, i)))
+        i = i + 1
+    }
+}
+
+lk_pad_to(b: AsmBuf, target: int) {
+    while b.length < target {
+        asm_buf_u8(b, 0)
+    }
+}
+
+pack LkPh {
+    ptype: int
+    flags: int
+    off: int
+    vaddr: int
+    filesz: int
+    memsz: int
+    align: int
+}
+
+lk_phdr(b: AsmBuf, ph: LkPh) {
+    asm_buf_u32(b, ph.ptype)
+    asm_buf_u32(b, ph.flags)
+    asm_buf_u64(b, ph.off)
+    asm_buf_u64(b, ph.vaddr)
+    asm_buf_u64(b, ph.vaddr)
+    asm_buf_u64(b, ph.filesz)
+    asm_buf_u64(b, ph.memsz)
+    asm_buf_u64(b, ph.align)
+}
+
+lk_parse_rela(raw: ptr, off: int, size: int, sec_kind: int) [LkRel] {
+    result: [LkRel] = []
+    count = size / 24
+    i = 0
+    while i < count {
+        base = off + i * 24
+        r_off = lk_r64(raw, base)
+        kind = lk_r32(raw, base + 8)
+        sym = lk_r32(raw, base + 12)
+        addend = load_i64(ptr_add(raw, base + 16))
+        push(result, LkRel {
+            sec_kind: sec_kind,
+            off: r_off,
+            sym: sym,
+            kind: kind,
+            addend: addend
+        })
+        i = i + 1
+    }
+    return result
+}
+
+lk_parse_object(path: str) LkObj {
+    fp = lk_fopen(path, "rb")
+    if fp == null {
+        lk_error("cannot open object file '" + path + "'")
+    }
+    lk_fseek(fp, 0, 2)
+    file_size = lk_ftell(fp)
+    lk_fseek(fp, 0, 0)
+    raw = a_malloc(file_size + 16)
+    if raw == null {
+        lk_error("out of memory")
+    }
+    got = lk_fread(raw, 1, file_size, fp)
+    lk_fclose(fp)
+    if got != file_size {
+        lk_error("failed to read object file '" + path + "'")
+    }
+    if file_size < 64 or load_u8(raw) != 127 or load_u8(ptr_add(raw, 1)) != 69 or load_u8(ptr_add(raw, 2)) != 76 or load_u8(ptr_add(raw, 3)) != 70 {
+        lk_error("not an ELF file: '" + path + "'")
+    }
+    if load_u8(ptr_add(raw, 4)) != 2 or load_u8(ptr_add(raw, 5)) != 1 {
+        lk_error("unsupported ELF class/endian in '" + path + "'")
+    }
+    if lk_r16(raw, 16) != 1 or lk_r16(raw, 18) != 62 {
+        lk_error("object is not x86_64 relocatable ELF: '" + path + "'")
+    }
+
+    shoff = lk_r64(raw, 40)
+    shentsize = lk_r16(raw, 58)
+    shnum = lk_r16(raw, 60)
+    shstrndx = lk_r16(raw, 62)
+    if shentsize != 64 or shnum <= 0 {
+        lk_error("invalid section table in '" + path + "'")
+    }
+    shstr_off = lk_r64(raw, shoff + shstrndx * 64 + 24)
+
+    text_idx = -1
+    rodata_idx = -1
+    data_idx = -1
+    text_src = 0
+    text_size = 0
+    rodata_src = 0
+    rodata_size = 0
+    data_src = 0
+    data_size = 0
+    sym_src = 0
+    sym_size = 0
+    sym_link = 0
+    str_src = 0
+    str_size = 0
+    rela_text_src = 0
+    rela_text_size = 0
+    rela_data_src = 0
+    rela_data_size = 0
+
+    i = 0
+    while i < shnum {
+        base = shoff + i * 64
+        name_off = lk_r32(raw, base)
+        name = ptr_as_str(ptr_add(raw, shstr_off + name_off))
+        sec_off = lk_r64(raw, base + 24)
+        sec_size = lk_r64(raw, base + 32)
+        if name == ".text" {
+            text_idx = i
+            text_src = sec_off
+            text_size = sec_size
+        } else if name == ".rodata" {
+            rodata_idx = i
+            rodata_src = sec_off
+            rodata_size = sec_size
+        } else if name == ".data" {
+            data_idx = i
+            data_src = sec_off
+            data_size = sec_size
+        } else if name == ".rela.text" {
+            rela_text_src = sec_off
+            rela_text_size = sec_size
+        } else if name == ".rela.data" {
+            rela_data_src = sec_off
+            rela_data_size = sec_size
+        } else if name == ".symtab" {
+            sym_src = sec_off
+            sym_size = sec_size
+            sym_link = lk_r32(raw, base + 40)
+        } else if name == ".strtab" {
+            str_src = sec_off
+            str_size = sec_size
+        }
+        i = i + 1
+    }
+    if text_idx < 0 or rodata_idx < 0 or data_idx < 0 or sym_size <= 0 {
+        lk_error("missing required sections in '" + path + "'")
+    }
+    if sym_link >= shnum {
+        lk_error("invalid symtab link in '" + path + "'")
+    }
+    str_src = lk_r64(raw, shoff + sym_link * 64 + 24)
+    str_size = lk_r64(raw, shoff + sym_link * 64 + 32)
+
+    syms: [LkSym] = []
+    sym_count = sym_size / 24
+    i = 0
+    while i < sym_count {
+        base = sym_src + i * 24
+        st_name = lk_r32(raw, base)
+        st_info = load_u8(ptr_add(raw, base + 4))
+        binding = st_info / 16
+        st_shndx = lk_r16(raw, base + 6)
+        st_value = lk_r64(raw, base + 8)
+        name = ptr_as_str(ptr_add(raw, str_src + st_name))
+        sec_kind = 0
+        if st_shndx != 0 {
+            if st_shndx == text_idx {
+                sec_kind = 1
+            } else if st_shndx == rodata_idx {
+                sec_kind = 2
+            } else if st_shndx == data_idx {
+                sec_kind = 3
+            }
+        }
+        push(syms, LkSym {
+            name: name,
+            binding: binding,
+            sec_kind: sec_kind,
+            value: st_value
+        })
+        i = i + 1
+    }
+
+    rels: [LkRel] = []
+    text_rels = lk_parse_rela(raw, rela_text_src, rela_text_size, 1)
+    for r in text_rels {
+        push(rels, r)
+    }
+    data_rels = lk_parse_rela(raw, rela_data_src, rela_data_size, 3)
+    for r in data_rels {
+        push(rels, r)
+    }
+
+    return LkObj {
+        raw: raw,
+        file_size: file_size,
+        syms: syms,
+        rels: rels,
+        text_src: text_src,
+        text_size: text_size,
+        rodata_src: rodata_src,
+        rodata_size: rodata_size,
+        data_src: data_src,
+        data_size: data_size,
+        text_base: 0,
+        rodata_base: 0,
+        data_base: 0
+    }
+}
+
+lk_add_ext(st: LkState, name: str) {
+    if name == "" {
+        return
+    }
+    if has(st.ext_index, name) {
+        return
+    }
+    st.ext_index[name] = len(st.exts)
+    push(st.exts, name)
+}
+
+lk_has_lib(libs: [str], name: str) bool {
+    for lib in libs {
+        if lib == name {
+            return true
+        }
+    }
+    return false
+}
+
+pack LkFileData {
+    raw: ptr
+    size: int
+}
+
+lk_read_whole(path: str) LkFileData {
+    fp = lk_fopen(path, "rb")
+    if fp == null {
+        lk_error("cannot open file '" + path + "'")
+    }
+    lk_fseek(fp, 0, 2)
+    size = lk_ftell(fp)
+    lk_fseek(fp, 0, 0)
+    raw = a_malloc(size + 16)
+    if raw == null {
+        lk_error("out of memory")
+    }
+    got = lk_fread(raw, 1, size, fp)
+    lk_fclose(fp)
+    if got != size {
+        lk_error("failed to read file '" + path + "'")
+    }
+    return LkFileData { raw: raw, size: size }
+}
+
+lk_read_soname(path: str) str {
+    fd = lk_read_whole(path)
+    raw = fd.raw
+    if fd.size < 64 or load_u8(raw) != 127 or load_u8(ptr_add(raw, 1)) != 69 or load_u8(ptr_add(raw, 2)) != 76 or load_u8(ptr_add(raw, 3)) != 70 {
+        return ""
+    }
+    if load_u8(ptr_add(raw, 4)) != 2 or load_u8(ptr_add(raw, 5)) != 1 {
+        return ""
+    }
+    shoff = lk_r64(raw, 40)
+    shentsize = lk_r16(raw, 58)
+    shnum = lk_r16(raw, 60)
+    if shentsize != 64 or shnum <= 0 {
+        return ""
+    }
+    i = 0
+    while i < shnum {
+        base = shoff + i * 64
+        typ = lk_r32(raw, base + 4)
+        if typ == 6 {
+            dyn_off = lk_r64(raw, base + 24)
+            dyn_size = lk_r64(raw, base + 32)
+            link = lk_r32(raw, base + 40)
+            if link >= shnum {
+                return ""
+            }
+            str_off = lk_r64(raw, shoff + link * 64 + 24)
+            j = 0
+            count = dyn_size / 16
+            while j < count {
+                entry = dyn_off + j * 16
+                tag = lk_r64(raw, entry)
+                if tag == 0 {
+                    return ""
+                }
+                if tag == 14 {
+                    val = lk_r64(raw, entry + 8)
+                    return ptr_as_str(ptr_add(raw, str_off + val))
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+lk_lookup_soname(name: str, dirs: [str]) str {
+    candidates: [str] = [
+        "lib" + name + ".so",
+        "lib" + name + ".so.6",
+        "lib" + name + ".so.0",
+        "lib" + name + ".so.1",
+        "lib" + name + ".so.2",
+        "lib" + name + ".so.3",
+        "lib" + name + ".so.4",
+        "lib" + name + ".so.5"
+    ]
+    for dir in dirs {
+        for cand in candidates {
+            path = dir + "/" + cand
+            if file_exists(path) {
+                soname = lk_read_soname(path)
+                if soname != "" {
+                    return soname
+                }
+                return cand
+            }
+        }
+    }
+    return ""
+}
+
+lk_collect_search_dirs(pkgflags: [str]) [str] {
+    dirs: [str] = []
+    for flag in pkgflags {
+        if starts_with(flag, "-L") and len(flag) > 2 {
+            push(dirs, substr(flag, 2, len(flag) - 2))
+        } else if starts_with(flag, "-Wl,") {
+            parts = split(substr(flag, 4, len(flag) - 4), ",")
+            for part in parts {
+                if starts_with(part, "-L") and len(part) > 2 {
+                    push(dirs, substr(part, 2, len(part) - 2))
+                }
+            }
+        }
+    }
+    push(dirs, "/usr/lib")
+    push(dirs, "/lib")
+    push(dirs, "/usr/lib64")
+    push(dirs, "/lib64")
+    push(dirs, "/usr/local/lib")
+    return dirs
+}
+
+lk_collect_libs(libs_arg: [str], pkgflags: [str]) [str] {
+    dirs = lk_collect_search_dirs(pkgflags)
+    libs: [str] = []
+    push(libs, "libc.so.6")
+    push(libs, "libm.so.6")
+    for lib in libs_arg {
+        lk_add_lib_impl(libs, lib, dirs)
+    }
+    for flag in pkgflags {
+        if starts_with(flag, "-l") and len(flag) > 2 {
+            lk_add_lib_impl(libs, substr(flag, 2, len(flag) - 2), dirs)
+        } else if flag == "-pthread" {
+            lk_add_lib_impl(libs, "pthread", dirs)
+        } else if starts_with(flag, "-Wl,") {
+            parts = split(substr(flag, 4, len(flag) - 4), ",")
+            for part in parts {
+                if starts_with(part, "-l") and len(part) > 2 {
+                    lk_add_lib_impl(libs, substr(part, 2, len(part) - 2), dirs)
+                }
+            }
+        }
+    }
+    return libs
+}
+
+lk_add_lib_impl(libs: [str], name: str, dirs: [str]) {
+    soname = ""
+    if name == "c" or name == "pthread" or name == "dl" or name == "rt" {
+        soname = "libc.so.6"
+    } else if name == "m" {
+        soname = "libm.so.6"
+    } else {
+        soname = lk_lookup_soname(name, dirs)
+        if soname == "" {
+            lk_error("cannot resolve shared library '-l" + name + "'")
+        }
+    }
+    if lk_has_lib(libs, soname) {
+        return
+    }
+    push(libs, soname)
+}
+
+lk_build_dynstr(st: LkState, libs: [str]) LkLayout {
+    dynstr = asm_buf_new()
+    asm_buf_u8(dynstr, 0)
+    lib_offs: [int] = []
+    for lib in libs {
+        push(lib_offs, lk_buf_add_str(dynstr, lib))
+    }
+    ext_offs: [int] = []
+    for name in st.exts {
+        push(ext_offs, lk_buf_add_str(dynstr, name))
+    }
+    return LkLayout {
+        libs: libs,
+        lib_offs: lib_offs,
+        hash_off: 0,
+        dynsym_off: 0,
+        dynstr_off: 0,
+        rela_off: 0,
+        plt_off: 0,
+        text_off: 0,
+        start_len: 34,
+        rodata_off: 0,
+        rx_end: 0,
+        rw_start: 0,
+        dynamic_off: 0,
+        dynamic_len: 0,
+        got_off: 0,
+        data_off: 0,
+        rw_end: 0,
+        dynstr_size: dynstr.length,
+        hash_size: 0,
+        dynsym_size: 0,
+        rela_size: 0,
+        plt_size: 0,
+        ext_offs: ext_offs
+    }
+}
+
+lk_emit_elf_header(out: AsmBuf, entry: int, phoff: int) {
+    asm_buf_u8(out, 127)
+    asm_buf_u8(out, 69)
+    asm_buf_u8(out, 76)
+    asm_buf_u8(out, 70)
+    asm_buf_u8(out, 2)
+    asm_buf_u8(out, 1)
+    asm_buf_u8(out, 1)
+    asm_buf_u8(out, 0)
+    asm_buf_u8(out, 0)
+    i = 0
+    while i < 7 {
+        asm_buf_u8(out, 0)
+        i = i + 1
+    }
+    lk_buf_u16(out, 2)
+    lk_buf_u16(out, 62)
+    asm_buf_u32(out, 1)
+    asm_buf_u64(out, entry)
+    asm_buf_u64(out, phoff)
+    asm_buf_u64(out, 0)
+    asm_buf_u32(out, 0)
+    lk_buf_u16(out, 64)
+    lk_buf_u16(out, 56)
+    lk_buf_u16(out, 5)
+    lk_buf_u16(out, 0)
+    lk_buf_u16(out, 0)
+    lk_buf_u16(out, 0)
+}
+
+lk_sym_addr(st: LkState, objs: [LkObj], base: int, obj: LkObj, sym: LkSym, plt_va_base: int) int {
+    if sym.binding == 1 {
+        if has(st.gdefs, sym.name) {
+            def = st.gdefs[sym.name]
+            target_obj = objs[def.obj]
+            if def.sec_kind == 1 {
+                return base + target_obj.text_base + def.value
+            } else if def.sec_kind == 2 {
+                return base + target_obj.rodata_base + def.value
+            } else if def.sec_kind == 3 {
+                return base + target_obj.data_base + def.value
+            }
+            lk_error("global symbol in unsupported section: " + sym.name)
+        }
+        if not has(st.ext_index, sym.name) {
+            lk_error("unresolved symbol: " + sym.name)
+        }
+        idx = st.ext_index[sym.name]
+        return plt_va_base + idx * 6
+    }
+    if sym.sec_kind == 1 {
+        return base + obj.text_base + sym.value
+    } else if sym.sec_kind == 2 {
+        return base + obj.rodata_base + sym.value
+    } else if sym.sec_kind == 3 {
+        return base + obj.data_base + sym.value
+    }
+    lk_error("undefined local symbol: " + sym.name)
+    return 0
+}
+
+lk_link_objects(obj_paths: [str], output: str, libs_arg: [str], pkgflags: [str]) {
+    base = 4194304
+
+    objs: [LkObj] = []
+    for path in obj_paths {
+        push(objs, lk_parse_object(path))
+    }
+    if len(objs) == 0 {
+        lk_error("no input objects")
+    }
+
+    st = LkState { gdefs: {}, exts: [], ext_index: {} }
+
+    oi = 0
+    while oi < len(objs) {
+        obj = objs[oi]
+        for sym in obj.syms {
+            if sym.binding == 1 and sym.sec_kind != 0 and sym.name != "" {
+                if not has(st.gdefs, sym.name) {
+                    st.gdefs[sym.name] = LkDef { obj: oi, sec_kind: sym.sec_kind, value: sym.value }
+                }
+            }
+        }
+        oi = oi + 1
+    }
+
+    oi = 0
+    while oi < len(objs) {
+        obj = objs[oi]
+        for sym in obj.syms {
+            if sym.binding == 1 and sym.sec_kind == 0 and sym.name != "" {
+                if not has(st.gdefs, sym.name) {
+                    lk_add_ext(st, sym.name)
+                }
+            }
+        }
+        oi = oi + 1
+    }
+    lk_add_ext(st, "__libc_start_main")
+
+    libs = lk_collect_libs(libs_arg, pkgflags)
+    layout = lk_build_dynstr(st, libs)
+    ext_count = len(st.exts)
+    lib_count = len(layout.libs)
+
+    interp = "/lib64/ld-linux-x86-64.so.2"
+    interp_off = 64 + 5 * 56
+    interp_len = a_strlen(interp) + 1
+
+    layout.hash_off = lk_align_up(interp_off + interp_len, 8)
+    layout.hash_size = 4 * (3 + ext_count + 1)
+    layout.dynsym_off = lk_align_up(layout.hash_off + layout.hash_size, 8)
+    layout.dynsym_size = (ext_count + 1) * 24
+    layout.dynstr_off = layout.dynsym_off + layout.dynsym_size
+    layout.rela_off = lk_align_up(layout.dynstr_off + layout.dynstr_size, 8)
+    layout.rela_size = ext_count * 24
+    layout.plt_off = lk_align_up(layout.rela_off + layout.rela_size, 16)
+    layout.plt_size = ext_count * 6
+    layout.text_off = lk_align_up(layout.plt_off + layout.plt_size, 16)
+
+    text_cursor = layout.text_off + layout.start_len
+    i = 0
+    while i < len(objs) {
+        text_cursor = lk_align_up(text_cursor, 16)
+        objs[i].text_base = text_cursor
+        text_cursor = text_cursor + objs[i].text_size
+        i = i + 1
+    }
+    rodata_cursor = lk_align_up(text_cursor, 8)
+    i = 0
+    while i < len(objs) {
+        rodata_cursor = lk_align_up(rodata_cursor, 8)
+        objs[i].rodata_base = rodata_cursor
+        rodata_cursor = rodata_cursor + objs[i].rodata_size
+        i = i + 1
+    }
+    layout.rodata_off = lk_align_up(text_cursor, 8)
+    layout.rx_end = rodata_cursor
+    layout.rw_start = lk_align_up(layout.rx_end, 4096)
+    layout.dynamic_off = layout.rw_start
+    layout.dynamic_len = (lib_count + 12) * 16
+    layout.got_off = lk_align_up(layout.dynamic_off + layout.dynamic_len, 8)
+    data_cursor = lk_align_up(layout.got_off + ext_count * 8, 8)
+    layout.data_off = data_cursor
+    i = 0
+    while i < len(objs) {
+        data_cursor = lk_align_up(data_cursor, 8)
+        objs[i].data_base = data_cursor
+        data_cursor = data_cursor + objs[i].data_size
+        i = i + 1
+    }
+    layout.rw_end = data_cursor
+
+    if not has(st.gdefs, "main") {
+        lk_error("missing main symbol")
+    }
+    main_def = st.gdefs["main"]
+    main_obj = objs[main_def.obj]
+    main_va = base + main_obj.text_base + main_def.value
+    libc_idx = st.ext_index["__libc_start_main"]
+    libc_plt_va = base + layout.plt_off + libc_idx * 6
+
+    out = asm_buf_new()
+    lk_emit_elf_header(out, base + layout.text_off, 64)
+    lk_phdr(out, LkPh { ptype: 6, flags: 4, off: 64, vaddr: base + 64, filesz: 5 * 56, memsz: 5 * 56, align: 8 })
+    lk_phdr(out, LkPh { ptype: 3, flags: 4, off: interp_off, vaddr: base + interp_off, filesz: interp_len, memsz: interp_len, align: 1 })
+    lk_phdr(out, LkPh { ptype: 1, flags: 5, off: 0, vaddr: base, filesz: layout.rx_end, memsz: layout.rx_end, align: 4096 })
+    lk_phdr(out, LkPh { ptype: 1, flags: 6, off: layout.rw_start, vaddr: base + layout.rw_start, filesz: layout.rw_end - layout.rw_start, memsz: layout.rw_end - layout.rw_start, align: 4096 })
+    lk_phdr(out, LkPh { ptype: 2, flags: 6, off: layout.dynamic_off, vaddr: base + layout.dynamic_off, filesz: layout.dynamic_len, memsz: layout.dynamic_len, align: 8 })
+
+    lk_pad_to(out, interp_off)
+    lk_buf_add_raw_str(out, interp)
+    asm_buf_u8(out, 0)
+
+    lk_pad_to(out, layout.hash_off)
+    asm_buf_u32(out, 1)
+    asm_buf_u32(out, ext_count + 1)
+    if ext_count > 0 {
+        asm_buf_u32(out, 1)
+    } else {
+        asm_buf_u32(out, 0)
+    }
+    i = 0
+    while i <= ext_count {
+        if i >= 1 and i < ext_count {
+            asm_buf_u32(out, i + 1)
+        } else {
+            asm_buf_u32(out, 0)
+        }
+        i = i + 1
+    }
+
+    lk_pad_to(out, layout.dynsym_off)
+    i = 0
+    while i < 24 {
+        asm_buf_u8(out, 0)
+        i = i + 1
+    }
+    sym_i = 0
+    while sym_i < ext_count {
+        asm_buf_u32(out, layout.ext_offs[sym_i])
+        asm_buf_u8(out, 18)
+        asm_buf_u8(out, 0)
+        lk_buf_u16(out, 0)
+        asm_buf_u64(out, 0)
+        asm_buf_u64(out, 0)
+        sym_i = sym_i + 1
+    }
+
+    lk_pad_to(out, layout.dynstr_off)
+    dynstr2 = asm_buf_new()
+    asm_buf_u8(dynstr2, 0)
+    for lib in layout.libs {
+        lk_buf_add_str(dynstr2, lib)
+    }
+    for name in st.exts {
+        lk_buf_add_str(dynstr2, name)
+    }
+    asm_buf_append_buf(out, dynstr2)
+
+    lk_pad_to(out, layout.rela_off)
+    sym_i = 0
+    while sym_i < ext_count {
+        asm_buf_u64(out, base + layout.got_off + sym_i * 8)
+        asm_buf_u64(out, (sym_i + 1) * 4294967296 + 6)
+        asm_buf_u64(out, 0)
+        sym_i = sym_i + 1
+    }
+
+    lk_pad_to(out, layout.plt_off)
+    sym_i = 0
+    while sym_i < ext_count {
+        entry_va = base + layout.plt_off + sym_i * 6
+        got_va = base + layout.got_off + sym_i * 8
+        disp = got_va - (entry_va + 6)
+        asm_buf_u8(out, 255)
+        asm_buf_u8(out, 37)
+        asm_buf_u32(out, disp)
+        sym_i = sym_i + 1
+    }
+
+    lk_pad_to(out, layout.text_off)
+    start_va = base + layout.text_off
+    lea_disp = main_va - (start_va + 28)
+    call_rel = libc_plt_va - (start_va + 33)
+    // _start: standard x86_64 glibc startup stub calling __libc_start_main.
+    asm_buf_u8(out, 72)
+    asm_buf_u8(out, 49)
+    asm_buf_u8(out, 237)
+    asm_buf_u8(out, 94)
+    asm_buf_u8(out, 72)
+    asm_buf_u8(out, 137)
+    asm_buf_u8(out, 226)
+    asm_buf_u8(out, 72)
+    asm_buf_u8(out, 131)
+    asm_buf_u8(out, 228)
+    asm_buf_u8(out, 240)
+    asm_buf_u8(out, 80)
+    asm_buf_u8(out, 84)
+    asm_buf_u8(out, 69)
+    asm_buf_u8(out, 49)
+    asm_buf_u8(out, 201)
+    asm_buf_u8(out, 69)
+    asm_buf_u8(out, 49)
+    asm_buf_u8(out, 192)
+    asm_buf_u8(out, 49)
+    asm_buf_u8(out, 201)
+    asm_buf_u8(out, 72)
+    asm_buf_u8(out, 141)
+    asm_buf_u8(out, 61)
+    asm_buf_u32(out, lea_disp)
+    asm_buf_u8(out, 232)
+    asm_buf_u32(out, call_rel)
+    asm_buf_u8(out, 244)
+
+    i = 0
+    while i < len(objs) {
+        lk_pad_to(out, objs[i].text_base)
+        asm_buf_append(out, ptr_add(objs[i].raw, objs[i].text_src), objs[i].text_size)
+        i = i + 1
+    }
+
+    i = 0
+    while i < len(objs) {
+        lk_pad_to(out, objs[i].rodata_base)
+        asm_buf_append(out, ptr_add(objs[i].raw, objs[i].rodata_src), objs[i].rodata_size)
+        i = i + 1
+    }
+
+    lk_pad_to(out, layout.rw_start)
+
+    di = 0
+    while di < lib_count {
+        asm_buf_u64(out, 1)
+        asm_buf_u64(out, layout.lib_offs[di])
+        di = di + 1
+    }
+    asm_buf_u64(out, 5)
+    asm_buf_u64(out, base + layout.dynstr_off)
+    asm_buf_u64(out, 6)
+    asm_buf_u64(out, base + layout.dynsym_off)
+    asm_buf_u64(out, 10)
+    asm_buf_u64(out, layout.dynstr_size)
+    asm_buf_u64(out, 11)
+    asm_buf_u64(out, 24)
+    asm_buf_u64(out, 4)
+    asm_buf_u64(out, base + layout.hash_off)
+    asm_buf_u64(out, 7)
+    asm_buf_u64(out, base + layout.rela_off)
+    asm_buf_u64(out, 8)
+    asm_buf_u64(out, layout.rela_size)
+    asm_buf_u64(out, 9)
+    asm_buf_u64(out, 24)
+    asm_buf_u64(out, 24)
+    asm_buf_u64(out, 0)
+    asm_buf_u64(out, 30)
+    asm_buf_u64(out, 8)
+    asm_buf_u64(out, 21)
+    asm_buf_u64(out, 0)
+    asm_buf_u64(out, 0)
+    asm_buf_u64(out, 0)
+
+    lk_pad_to(out, layout.got_off)
+    lk_pad_to(out, layout.data_off)
+    i = 0
+    while i < len(objs) {
+        lk_pad_to(out, objs[i].data_base)
+        asm_buf_append(out, ptr_add(objs[i].raw, objs[i].data_src), objs[i].data_size)
+        i = i + 1
+    }
+    lk_pad_to(out, layout.rw_end)
+
+    plt_va_base = base + layout.plt_off
+    i = 0
+    while i < len(objs) {
+        obj = objs[i]
+        for r in obj.rels {
+            if r.sym >= len(obj.syms) {
+                lk_error("invalid relocation symbol index")
+            }
+            sym = obj.syms[r.sym]
+            target_va = lk_sym_addr(st, objs, base, obj, sym, plt_va_base)
+            place_file = 0
+            if r.sec_kind == 1 {
+                place_file = obj.text_base + r.off
+            } else if r.sec_kind == 3 {
+                place_file = obj.data_base + r.off
+            } else {
+                lk_error("unsupported relocation section")
+            }
+            place_va = base + place_file
+            if r.kind == 2 or r.kind == 4 {
+                value = target_va + r.addend - place_va
+                asm_buf_patch32(out, place_file, value)
+            } else if r.kind == 1 {
+                value = target_va + r.addend
+                store_i64(ptr_add(out.data, place_file), value)
+            } else {
+                lk_error("unsupported relocation type " + to_str(r.kind))
+            }
+        }
+        i = i + 1
+    }
+
+    fp = a_fopen(output, "wb")
+    if fp == null {
+        lk_error("cannot write output file '" + output + "'")
+    }
+    written = a_fwrite(out.data, 1, out.length, fp)
+    if written != out.length {
+        a_fclose(fp)
+        lk_error("failed to write output file '" + output + "'")
+    }
+    if a_fclose(fp) != 0 {
+        lk_error("failed to close output file '" + output + "'")
+    }
+    if lk_chmod(output, 493) != 0 {
+        lk_error("failed to chmod output file '" + output + "'")
+    }
+}

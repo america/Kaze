@@ -1,0 +1,1482 @@
+// Kaze selfhost: two-pass x86_64 assembler (Intel syntax) and ELF64 .o writer helpers.
+
+extern "malloc" a_malloc(size: int) ptr
+extern "realloc" a_realloc(pointer: ptr, size: int) ptr
+extern "free" a_free(pointer: ptr)
+extern "memcpy" a_memcpy(dst: ptr, src: ptr, count: int) ptr
+extern "strlen" a_strlen(text: str) int
+extern "strtod" a_strtod(text: str, end: ptr) float
+extern "fopen" a_fopen(path: str, mode: str) ptr
+extern "fwrite" a_fwrite(src: ptr, size: int, count: int, stream: ptr) int
+extern "fclose" a_fclose(stream: ptr) int
+
+pack AsmBuf {
+    data: ptr
+    length: int
+    cap: int
+}
+
+pack AsmMem {
+    kind: int
+    base: int
+    index: int
+    disp: int
+    sym: str
+    size: int
+}
+
+pack AsmOp {
+    kind: int
+    reg: int
+    imm: int
+    text: str
+    mem: AsmMem
+}
+
+pack AsmReloc {
+    sec: int
+    off: int
+    sym: str
+    kind: int
+    addend: int
+}
+
+pack AsmLabel {
+    name: str
+    sec: int
+    off: int
+}
+
+pack AsmObject {
+    text: AsmBuf
+    rodata: AsmBuf
+    data: AsmBuf
+    relocs: [AsmReloc]
+    labels: [AsmLabel]
+    idx: map[str, int]
+    globals: [str]
+    gset: map[str, bool]
+    cur: int
+}
+
+asm_error(message: str) {
+    eprint("kaze1: assembler: " + message)
+    exit(1)
+}
+
+asm_buf_new() AsmBuf {
+    data = a_malloc(4096)
+    if data == null {
+        asm_error("out of memory")
+    }
+    return AsmBuf { data: data, length: 0, cap: 4096 }
+}
+
+asm_buf_reserve(b: AsmBuf, extra: int) {
+    if b.length + extra <= b.cap {
+        return
+    }
+    cap = b.cap
+    while cap < b.length + extra {
+        cap = cap * 2
+    }
+    grown = a_realloc(b.data, cap)
+    if grown == null {
+        asm_error("out of memory")
+    }
+    b.data = grown
+    b.cap = cap
+}
+
+asm_buf_u8(b: AsmBuf, value: int) {
+    asm_buf_reserve(b, 1)
+    store_u8(ptr_add(b.data, b.length), value & 255)
+    b.length = b.length + 1
+}
+
+asm_buf_u32(b: AsmBuf, value: int) {
+    asm_buf_u8(b, value & 255)
+    asm_buf_u8(b, (value >> 8) & 255)
+    asm_buf_u8(b, (value >> 16) & 255)
+    asm_buf_u8(b, (value >> 24) & 255)
+}
+
+asm_buf_u64(b: AsmBuf, value: int) {
+    i = 0
+    v = value
+    while i < 8 {
+        asm_buf_u8(b, v & 255)
+        v = v >> 8
+        i = i + 1
+    }
+}
+
+asm_buf_patch32(b: AsmBuf, offset: int, value: int) {
+    store_u8(ptr_add(b.data, offset), value & 255)
+    store_u8(ptr_add(b.data, offset + 1), (value >> 8) & 255)
+    store_u8(ptr_add(b.data, offset + 2), (value >> 16) & 255)
+    store_u8(ptr_add(b.data, offset + 3), (value >> 24) & 255)
+}
+
+asm_buf_append(dst: AsmBuf, src: ptr, count: int) {
+    if count <= 0 {
+        return
+    }
+    asm_buf_reserve(dst, count)
+    a_memcpy(ptr_add(dst.data, dst.length), src, count)
+    dst.length = dst.length + count
+}
+
+asm_buf_append_buf(dst: AsmBuf, src: AsmBuf) {
+    asm_buf_append(dst, src.data, src.length)
+}
+
+asm_buf_align(b: AsmBuf, alignment: int) {
+    if alignment <= 1 {
+        return
+    }
+    while b.length % alignment != 0 {
+        asm_buf_u8(b, 0)
+    }
+}
+
+asm_skip_ws(p: ptr, index: int, length: int) int {
+    i = index
+    while i < length {
+        c = load_u8(ptr_add(p, i))
+        if c == 32 or c == 9 or c == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+asm_token_end(p: ptr, index: int, length: int) int {
+    i = index
+    while i < length {
+        c = load_u8(ptr_add(p, i))
+        if c == 32 or c == 9 or c == 13 {
+            break
+        }
+        i = i + 1
+    }
+    return i
+}
+
+asm_token_eq(p: ptr, start: int, stop: int, text: str) bool {
+    if stop - start != a_strlen(text) {
+        return false
+    }
+    q = str_as_ptr(text)
+    i = 0
+    while start + i < stop {
+        if load_u8(ptr_add(p, start + i)) != load_u8(ptr_add(q, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+asm_parse_int(p: ptr, start: int, stop: int) int {
+    i = start
+    negative = false
+    if i < stop and load_u8(ptr_add(p, i)) == 45 {
+        negative = true
+        i = i + 1
+    }
+    base = 10
+    if i + 1 < stop and load_u8(ptr_add(p, i)) == 48 {
+        c1 = load_u8(ptr_add(p, i + 1))
+        if c1 == 120 or c1 == 88 {
+            base = 16
+            i = i + 2
+        }
+    }
+    value = 0
+    while i < stop {
+        c = load_u8(ptr_add(p, i))
+        digit = -1
+        if c >= 48 and c <= 57 {
+            digit = c - 48
+        } else if base == 16 and c >= 97 and c <= 102 {
+            digit = c - 97 + 10
+        } else if base == 16 and c >= 65 and c <= 70 {
+            digit = c - 65 + 10
+        }
+        if digit < 0 {
+            break
+        }
+        value = value * base + digit
+        i = i + 1
+    }
+    if negative {
+        return 0 - value
+    }
+    return value
+}
+
+asm_reg64(p: ptr, start: int, stop: int) int {
+    if asm_token_eq(p, start, stop, "rax") { return 0 }
+    if asm_token_eq(p, start, stop, "rcx") { return 1 }
+    if asm_token_eq(p, start, stop, "rdx") { return 2 }
+    if asm_token_eq(p, start, stop, "rbx") { return 3 }
+    if asm_token_eq(p, start, stop, "rsp") { return 4 }
+    if asm_token_eq(p, start, stop, "rbp") { return 5 }
+    if asm_token_eq(p, start, stop, "rsi") { return 6 }
+    if asm_token_eq(p, start, stop, "rdi") { return 7 }
+    if asm_token_eq(p, start, stop, "r8") { return 8 }
+    if asm_token_eq(p, start, stop, "r9") { return 9 }
+    if asm_token_eq(p, start, stop, "r10") { return 10 }
+    if asm_token_eq(p, start, stop, "r11") { return 11 }
+    if asm_token_eq(p, start, stop, "r12") { return 12 }
+    if asm_token_eq(p, start, stop, "r13") { return 13 }
+    if asm_token_eq(p, start, stop, "r14") { return 14 }
+    if asm_token_eq(p, start, stop, "r15") { return 15 }
+    return -1
+}
+
+asm_reg32(p: ptr, start: int, stop: int) int {
+    if asm_token_eq(p, start, stop, "eax") { return 0 }
+    if asm_token_eq(p, start, stop, "ecx") { return 1 }
+    if asm_token_eq(p, start, stop, "edx") { return 2 }
+    if asm_token_eq(p, start, stop, "ebx") { return 3 }
+    if asm_token_eq(p, start, stop, "esp") { return 4 }
+    if asm_token_eq(p, start, stop, "ebp") { return 5 }
+    if asm_token_eq(p, start, stop, "esi") { return 6 }
+    if asm_token_eq(p, start, stop, "edi") { return 7 }
+    if asm_token_eq(p, start, stop, "r8d") { return 8 }
+    if asm_token_eq(p, start, stop, "r9d") { return 9 }
+    if asm_token_eq(p, start, stop, "r10d") { return 10 }
+    if asm_token_eq(p, start, stop, "r11d") { return 11 }
+    if asm_token_eq(p, start, stop, "r12d") { return 12 }
+    if asm_token_eq(p, start, stop, "r13d") { return 13 }
+    if asm_token_eq(p, start, stop, "r14d") { return 14 }
+    if asm_token_eq(p, start, stop, "r15d") { return 15 }
+    return -1
+}
+
+asm_reg8(p: ptr, start: int, stop: int) int {
+    if asm_token_eq(p, start, stop, "al") { return 0 }
+    if asm_token_eq(p, start, stop, "cl") { return 1 }
+    if asm_token_eq(p, start, stop, "dl") { return 2 }
+    if asm_token_eq(p, start, stop, "bl") { return 3 }
+    if asm_token_eq(p, start, stop, "spl") { return 4 }
+    if asm_token_eq(p, start, stop, "bpl") { return 5 }
+    if asm_token_eq(p, start, stop, "sil") { return 6 }
+    if asm_token_eq(p, start, stop, "dil") { return 7 }
+    if asm_token_eq(p, start, stop, "r8b") { return 8 }
+    if asm_token_eq(p, start, stop, "r9b") { return 9 }
+    if asm_token_eq(p, start, stop, "r10b") { return 10 }
+    if asm_token_eq(p, start, stop, "r11b") { return 11 }
+    if asm_token_eq(p, start, stop, "r12b") { return 12 }
+    if asm_token_eq(p, start, stop, "r13b") { return 13 }
+    if asm_token_eq(p, start, stop, "r14b") { return 14 }
+    if asm_token_eq(p, start, stop, "r15b") { return 15 }
+    return -1
+}
+
+asm_xmm(p: ptr, start: int, stop: int) int {
+    if asm_token_eq(p, start, stop, "xmm0") { return 0 }
+    if asm_token_eq(p, start, stop, "xmm1") { return 1 }
+    if asm_token_eq(p, start, stop, "xmm2") { return 2 }
+    if asm_token_eq(p, start, stop, "xmm3") { return 3 }
+    if asm_token_eq(p, start, stop, "xmm4") { return 4 }
+    if asm_token_eq(p, start, stop, "xmm5") { return 5 }
+    if asm_token_eq(p, start, stop, "xmm6") { return 6 }
+    if asm_token_eq(p, start, stop, "xmm7") { return 7 }
+    if asm_token_eq(p, start, stop, "xmm8") { return 8 }
+    if asm_token_eq(p, start, stop, "xmm9") { return 9 }
+    if asm_token_eq(p, start, stop, "xmm10") { return 10 }
+    if asm_token_eq(p, start, stop, "xmm11") { return 11 }
+    if asm_token_eq(p, start, stop, "xmm12") { return 12 }
+    if asm_token_eq(p, start, stop, "xmm13") { return 13 }
+    if asm_token_eq(p, start, stop, "xmm14") { return 14 }
+    if asm_token_eq(p, start, stop, "xmm15") { return 15 }
+    return -1
+}
+
+asm_find_lbracket(p: ptr, start: int, stop: int) int {
+    i = start
+    while i < stop {
+        if load_u8(ptr_add(p, i)) == 91 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+asm_parse_mem(line: str, p: ptr, start: int, stop: int, lb: int, size: int) AsmMem {
+    rb = lb + 1
+    while rb < stop and load_u8(ptr_add(p, rb)) != 93 {
+        rb = rb + 1
+    }
+    i = asm_skip_ws(p, lb + 1, rb)
+    te = i
+    while te < rb {
+        c = load_u8(ptr_add(p, te))
+        if c == 32 or c == 9 or c == 13 or c == 43 or c == 45 {
+            break
+        }
+        te = te + 1
+    }
+    if asm_token_eq(p, i, te, "rip") {
+        j = asm_skip_ws(p, te, rb)
+        if j < rb and load_u8(ptr_add(p, j)) == 43 {
+            j = asm_skip_ws(p, j + 1, rb)
+        }
+        ss = j
+        while j < rb {
+            c = load_u8(ptr_add(p, j))
+            if c == 32 or c == 9 or c == 13 {
+                break
+            }
+            j = j + 1
+        }
+        sym = substr(line, ss, j - ss)
+        return AsmMem { kind: 1, base: -1, index: -1, disp: 0, sym: sym, size: size }
+    }
+    base = -1
+    index = -1
+    disp = 0
+    i = lb + 1
+    while i < rb {
+        i = asm_skip_ws(p, i, rb)
+        if i >= rb {
+            break
+        }
+        c = load_u8(ptr_add(p, i))
+        if c == 43 {
+            i = i + 1
+            continue
+        }
+        sign = 1
+        if c == 45 {
+            sign = -1
+            i = i + 1
+            i = asm_skip_ws(p, i, rb)
+        }
+        if i >= rb {
+            break
+        }
+        ts = i
+        while i < rb {
+            c = load_u8(ptr_add(p, i))
+            if c == 32 or c == 9 or c == 13 or c == 43 or c == 45 {
+                break
+            }
+            i = i + 1
+        }
+        te = i
+        reg = asm_reg64(p, ts, te)
+        if reg >= 0 {
+            if base < 0 {
+                base = reg
+            } else {
+                index = reg
+            }
+        } else {
+            value = asm_parse_int(p, ts, te)
+            disp = disp + sign * value
+        }
+    }
+    return AsmMem { kind: 0, base: base, index: index, disp: disp, sym: "", size: size }
+}
+
+asm_parse_op(line: str, p: ptr, start: int, stop: int) AsmOp {
+    lb = asm_find_lbracket(p, start, stop)
+    if lb >= 0 {
+        size = 0
+        c = load_u8(ptr_add(p, start))
+        if c == 98 or c == 66 {
+            size = 1
+        } else if c == 100 or c == 68 {
+            size = 4
+        } else if c == 113 or c == 81 {
+            size = 8
+        }
+        mem = asm_parse_mem(line, p, start, stop, lb, size)
+        return AsmOp { kind: 5, reg: -1, imm: 0, text: "", mem: mem }
+    }
+    r = asm_reg64(p, start, stop)
+    if r >= 0 {
+        empty = AsmMem { kind: 0, base: -1, index: -1, disp: 0, sym: "", size: 0 }
+        return AsmOp { kind: 1, reg: r, imm: 0, text: "", mem: empty }
+    }
+    r = asm_reg32(p, start, stop)
+    if r >= 0 {
+        empty = AsmMem { kind: 0, base: -1, index: -1, disp: 0, sym: "", size: 0 }
+        return AsmOp { kind: 2, reg: r, imm: 0, text: "", mem: empty }
+    }
+    r = asm_reg8(p, start, stop)
+    if r >= 0 {
+        empty = AsmMem { kind: 0, base: -1, index: -1, disp: 0, sym: "", size: 0 }
+        return AsmOp { kind: 3, reg: r, imm: 0, text: "", mem: empty }
+    }
+    r = asm_xmm(p, start, stop)
+    if r >= 0 {
+        empty = AsmMem { kind: 0, base: -1, index: -1, disp: 0, sym: "", size: 0 }
+        return AsmOp { kind: 4, reg: r, imm: 0, text: "", mem: empty }
+    }
+    c = load_u8(ptr_add(p, start))
+    if c == 45 or (c >= 48 and c <= 57) {
+        value = asm_parse_int(p, start, stop)
+        empty = AsmMem { kind: 0, base: -1, index: -1, disp: 0, sym: "", size: 0 }
+        return AsmOp { kind: 6, reg: -1, imm: value, text: "", mem: empty }
+    }
+    text = substr(line, start, stop - start)
+    empty = AsmMem { kind: 0, base: -1, index: -1, disp: 0, sym: "", size: 0 }
+    return AsmOp { kind: 7, reg: -1, imm: 0, text: text, mem: empty }
+}
+
+asm_cur_buf(obj: AsmObject) AsmBuf {
+    if obj.cur == 1 {
+        return obj.rodata
+    }
+    if obj.cur == 2 {
+        return obj.data
+    }
+    return obj.text
+}
+
+asm_cur_len(obj: AsmObject) int {
+    if obj.cur == 0 {
+        return obj.text.length
+    }
+    if obj.cur == 1 {
+        return obj.rodata.length
+    }
+    if obj.cur == 2 {
+        return obj.data.length
+    }
+    return 0
+}
+
+asm_put(obj: AsmObject, value: int) {
+    if obj.cur == 0 {
+        asm_buf_u8(obj.text, value)
+    } else if obj.cur == 1 {
+        asm_buf_u8(obj.rodata, value)
+    } else if obj.cur == 2 {
+        asm_buf_u8(obj.data, value)
+    }
+}
+
+asm_put2(obj: AsmObject, value: int) {
+    asm_put(obj, value & 255)
+    asm_put(obj, (value >> 8) & 255)
+}
+
+asm_put4(obj: AsmObject, value: int) {
+    asm_put(obj, value & 255)
+    asm_put(obj, (value >> 8) & 255)
+    asm_put(obj, (value >> 16) & 255)
+    asm_put(obj, (value >> 24) & 255)
+}
+
+asm_put8(obj: AsmObject, value: int) {
+    i = 0
+    v = value
+    while i < 8 {
+        asm_put(obj, v & 255)
+        v = v >> 8
+        i = i + 1
+    }
+}
+
+asm_add_reloc(obj: AsmObject, sec: int, off: int, sym: str, kind: int, addend: int) {
+    push(obj.relocs, AsmReloc { sec: sec, off: off, sym: sym, kind: kind, addend: addend })
+}
+
+asm_emit_rex(obj: AsmObject, force: int, w: int, r: int, x: int, b: int) {
+    value = 64
+    if w != 0 {
+        value = value + 8
+    }
+    if r >= 8 {
+        value = value + 4
+    }
+    if x >= 8 {
+        value = value + 2
+    }
+    if b >= 8 {
+        value = value + 1
+    }
+    if force != 0 or w != 0 or r >= 8 or x >= 8 or b >= 8 {
+        asm_put(obj, value)
+    }
+}
+
+asm_mem_b(mem: AsmMem) int {
+    if mem.kind == 1 {
+        return 0
+    }
+    if mem.base < 0 {
+        return 0
+    }
+    return mem.base
+}
+
+asm_mem_x(mem: AsmMem) int {
+    if mem.kind == 1 {
+        return 0
+    }
+    if mem.index < 0 {
+        return 0
+    }
+    return mem.index
+}
+
+asm_emit_mem(obj: AsmObject, reg_field: int, mem: AsmMem, tail: int) {
+    if mem.kind == 1 {
+        asm_put(obj, ((reg_field & 7) << 3) | 5)
+        off = asm_cur_len(obj)
+        asm_add_reloc(obj, obj.cur, off, mem.sym, 2, 0 - (4 + tail))
+        asm_put4(obj, 0)
+        return
+    }
+    base = mem.base
+    index = mem.index
+    disp = mem.disp
+    if base < 0 and index < 0 {
+        asm_error("invalid memory operand")
+    }
+    mod = 0
+    if base < 0 {
+        mod = 2
+    } else if disp == 0 and (base & 7) != 5 {
+        mod = 0
+    } else if disp >= -128 and disp <= 127 {
+        mod = 1
+    } else {
+        mod = 2
+    }
+    rm = 0
+    if base < 0 {
+        rm = 4
+    } else {
+        rm = base & 7
+    }
+    use_sib = index >= 0 or rm == 4
+    if use_sib {
+        rm = 4
+    }
+    asm_put(obj, (mod << 6) | ((reg_field & 7) << 3) | rm)
+    if use_sib {
+        idx = 4
+        if index >= 0 {
+            idx = index & 7
+        }
+        base_low = 5
+        if base >= 0 {
+            base_low = base & 7
+        }
+        asm_put(obj, (idx << 3) | base_low)
+    }
+    if mod == 1 {
+        asm_put(obj, disp & 255)
+    } else if mod == 2 {
+        asm_put4(obj, disp)
+    }
+}
+
+asm_op_size(op: AsmOp) int {
+    if op.kind == 3 {
+        return 1
+    }
+    if op.kind == 2 {
+        return 4
+    }
+    return 8
+}
+
+asm_encode_alu(obj: AsmObject, op1: AsmOp, op2: AsmOp, rr8: int, rr: int, ext: int) {
+    if op1.kind != 1 and op1.kind != 2 and op1.kind != 3 {
+        asm_error("unsupported ALU destination")
+    }
+    size = asm_op_size(op1)
+    if op2.kind == 6 {
+        imm = op2.imm
+        if size == 1 {
+            asm_emit_rex(obj, 1, 0, 0, 0, op1.reg)
+            asm_put(obj, 128)
+            asm_put(obj, 192 | (ext << 3) | (op1.reg & 7))
+            asm_put(obj, imm & 255)
+        } else {
+            w = 0
+            if size == 8 {
+                w = 1
+            }
+            asm_emit_rex(obj, 0, w, 0, 0, op1.reg)
+            asm_put(obj, 129)
+            asm_put(obj, 192 | (ext << 3) | (op1.reg & 7))
+            asm_put4(obj, imm)
+        }
+        return
+    }
+    if op2.kind != 1 and op2.kind != 2 and op2.kind != 3 {
+        asm_error("unsupported ALU source")
+    }
+    w = 0
+    if size == 8 {
+        w = 1
+    }
+    force = 0
+    if size == 1 {
+        force = 1
+    }
+    asm_emit_rex(obj, force, w, op1.reg, 0, op2.reg)
+    if size == 1 {
+        asm_put(obj, rr8)
+    } else {
+        asm_put(obj, rr)
+    }
+    asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+}
+
+asm_encode_mov(obj: AsmObject, op1: AsmOp, op2: AsmOp) {
+    if op1.kind == 1 or op1.kind == 2 or op1.kind == 3 {
+        if op2.kind == 1 or op2.kind == 2 or op2.kind == 3 {
+            size = asm_op_size(op1)
+            w = 0
+            if size == 8 {
+                w = 1
+            }
+            force = 0
+            if size == 1 {
+                force = 1
+            }
+            asm_emit_rex(obj, force, w, op1.reg, 0, op2.reg)
+            if size == 1 {
+                asm_put(obj, 138)
+            } else {
+                asm_put(obj, 139)
+            }
+            asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+            return
+        }
+        if op2.kind == 6 {
+            size = asm_op_size(op1)
+            if size == 1 {
+                asm_emit_rex(obj, 1, 0, 0, 0, op1.reg)
+                asm_put(obj, 176 + (op1.reg & 7))
+                asm_put(obj, op2.imm & 255)
+            } else if size == 4 {
+                asm_emit_rex(obj, 0, 0, 0, 0, op1.reg)
+                asm_put(obj, 184 + (op1.reg & 7))
+                asm_put4(obj, op2.imm)
+            } else {
+                asm_emit_rex(obj, 0, 1, 0, 0, op1.reg)
+                asm_put(obj, 184 + (op1.reg & 7))
+                asm_put8(obj, op2.imm)
+            }
+            return
+        }
+        if op2.kind == 5 {
+            size = asm_op_size(op1)
+            w = 0
+            if size == 8 {
+                w = 1
+            }
+            force = 0
+            if size == 1 {
+                force = 1
+            }
+            asm_emit_rex(obj, force, w, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+            if size == 1 {
+                asm_put(obj, 138)
+            } else {
+                asm_put(obj, 139)
+            }
+            asm_emit_mem(obj, op1.reg, op2.mem, 0)
+            return
+        }
+        asm_error("unsupported mov source")
+    }
+    if op1.kind == 5 {
+        if op2.kind == 1 or op2.kind == 2 or op2.kind == 3 {
+            size = asm_op_size(op2)
+            w = 0
+            if size == 8 {
+                w = 1
+            }
+            force = 0
+            if size == 1 {
+                force = 1
+            }
+            asm_emit_rex(obj, force, w, op2.reg, asm_mem_x(op1.mem), asm_mem_b(op1.mem))
+            if size == 1 {
+                asm_put(obj, 136)
+            } else {
+                asm_put(obj, 137)
+            }
+            asm_emit_mem(obj, op2.reg, op1.mem, 0)
+            return
+        }
+        if op2.kind == 6 {
+            size = op1.mem.size
+            if size == 0 {
+                size = 8
+            }
+            w = 0
+            if size == 8 {
+                w = 1
+            }
+            asm_emit_rex(obj, 0, w, 0, asm_mem_x(op1.mem), asm_mem_b(op1.mem))
+            if size == 1 {
+                asm_put(obj, 198)
+                asm_emit_mem(obj, 0, op1.mem, 1)
+                asm_put(obj, op2.imm & 255)
+            } else {
+                asm_put(obj, 199)
+                asm_emit_mem(obj, 0, op1.mem, 4)
+                asm_put4(obj, op2.imm)
+            }
+            return
+        }
+        asm_error("unsupported mov destination")
+    }
+    asm_error("unsupported mov operands")
+}
+
+asm_encode_movq(obj: AsmObject, op1: AsmOp, op2: AsmOp) {
+    if op1.kind == 4 and op2.kind == 1 {
+        asm_put(obj, 102)
+        asm_emit_rex(obj, 1, 1, op1.reg, 0, op2.reg)
+        asm_put(obj, 15)
+        asm_put(obj, 110)
+        asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+        return
+    }
+    if op1.kind == 1 and op2.kind == 4 {
+        asm_put(obj, 102)
+        asm_emit_rex(obj, 1, 1, op2.reg, 0, op1.reg)
+        asm_put(obj, 15)
+        asm_put(obj, 126)
+        asm_put(obj, 192 | ((op2.reg & 7) << 3) | (op1.reg & 7))
+        return
+    }
+    if op1.kind == 5 and op2.kind == 4 {
+        asm_put(obj, 102)
+        asm_emit_rex(obj, 1, 1, op2.reg, asm_mem_x(op1.mem), asm_mem_b(op1.mem))
+        asm_put(obj, 15)
+        asm_put(obj, 126)
+        asm_emit_mem(obj, op2.reg, op1.mem, 0)
+        return
+    }
+    if op1.kind == 4 and op2.kind == 5 {
+        asm_put(obj, 102)
+        asm_emit_rex(obj, 1, 1, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+        asm_put(obj, 15)
+        asm_put(obj, 110)
+        asm_emit_mem(obj, op1.reg, op2.mem, 0)
+        return
+    }
+    if op1.kind == 4 and op2.kind == 4 {
+        asm_put(obj, 243)
+        asm_emit_rex(obj, 0, 0, op1.reg, 0, op2.reg)
+        asm_put(obj, 15)
+        asm_put(obj, 126)
+        asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+        return
+    }
+    asm_error("unsupported movq operands")
+}
+
+asm_encode_sse(obj: AsmObject, op1: AsmOp, op2: AsmOp, opcode: int) {
+    if op1.kind != 4 {
+        asm_error("SSE destination must be xmm")
+    }
+    asm_put(obj, 102)
+    if op2.kind == 4 {
+        asm_emit_rex(obj, 0, 0, op1.reg, 0, op2.reg)
+        asm_put(obj, 15)
+        asm_put(obj, opcode)
+        asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+    } else if op2.kind == 5 {
+        asm_emit_rex(obj, 0, 0, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+        asm_put(obj, 15)
+        asm_put(obj, opcode)
+        asm_emit_mem(obj, op1.reg, op2.mem, 0)
+    } else {
+        asm_error("unsupported SSE source")
+    }
+}
+
+asm_encode_setcc(obj: AsmObject, op: AsmOp, cc: int) {
+    if op.kind != 3 {
+        asm_error("setcc requires byte register")
+    }
+    asm_emit_rex(obj, 1, 0, 0, 0, op.reg)
+    asm_put(obj, 15)
+    asm_put(obj, 144 + cc)
+    asm_put(obj, 192 | (op.reg & 7))
+}
+
+asm_insn(obj: AsmObject, mnem: str, line: str, start: int) {
+    p = str_as_ptr(line)
+    n = a_strlen(line)
+    s1 = asm_skip_ws(p, start, n)
+    if s1 >= n {
+        if mnem == "ret" {
+            asm_put(obj, 195)
+            return
+        }
+        if mnem == "cqo" {
+            asm_put(obj, 72)
+            asm_put(obj, 153)
+            return
+        }
+        asm_error("missing operands for '" + mnem + "'")
+    }
+    e1 = s1
+    depth = 0
+    while e1 < n {
+        c = load_u8(ptr_add(p, e1))
+        if c == 91 {
+            depth = depth + 1
+        } else if c == 93 {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        } else if c == 44 and depth == 0 {
+            break
+        }
+        e1 = e1 + 1
+    }
+    while e1 > s1 {
+        c = load_u8(ptr_add(p, e1 - 1))
+        if c == 32 or c == 9 or c == 13 {
+            e1 = e1 - 1
+        } else {
+            break
+        }
+    }
+    s2 = n
+    e2 = n
+    if e1 < n and load_u8(ptr_add(p, e1)) == 44 {
+        s2 = asm_skip_ws(p, e1 + 1, n)
+        e2 = s2
+        depth2 = 0
+        while e2 < n {
+            c = load_u8(ptr_add(p, e2))
+            if c == 91 {
+                depth2 = depth2 + 1
+            } else if c == 93 {
+                if depth2 > 0 {
+                    depth2 = depth2 - 1
+                }
+            } else if c == 44 and depth2 == 0 {
+                break
+            }
+            e2 = e2 + 1
+        }
+        while e2 > s2 {
+            c = load_u8(ptr_add(p, e2 - 1))
+            if c == 32 or c == 9 or c == 13 {
+                e2 = e2 - 1
+            } else {
+                break
+            }
+        }
+    }
+    empty_mem = AsmMem { kind: 0, base: -1, index: -1, disp: 0, sym: "", size: 0 }
+    empty_op = AsmOp { kind: 0, reg: -1, imm: 0, text: "", mem: empty_mem }
+    op1 = empty_op
+    op2 = empty_op
+    if e1 > s1 {
+        op1 = asm_parse_op(line, p, s1, e1)
+    }
+    if e2 > s2 {
+        op2 = asm_parse_op(line, p, s2, e2)
+    }
+
+    if mnem == "ret" {
+        asm_put(obj, 195)
+        return
+    }
+    if mnem == "cqo" {
+        asm_put(obj, 72)
+        asm_put(obj, 153)
+        return
+    }
+    if mnem == "push" or mnem == "pop" {
+        if op1.kind != 1 {
+            asm_error("unsupported " + mnem)
+        }
+        asm_emit_rex(obj, 0, 0, 0, 0, op1.reg)
+        if mnem == "push" {
+            asm_put(obj, 80 + (op1.reg & 7))
+        } else {
+            asm_put(obj, 88 + (op1.reg & 7))
+        }
+        return
+    }
+    if mnem == "call" {
+        if op1.kind == 1 {
+            asm_emit_rex(obj, 0, 0, 0, 0, op1.reg)
+            asm_put(obj, 255)
+            asm_put(obj, 208 | (op1.reg & 7))
+            return
+        }
+        if op1.kind != 7 {
+            asm_error("unsupported call target")
+        }
+        sym = op1.text
+        if ends_with(sym, "@PLT") {
+            sym = substr(sym, 0, len(sym) - 4)
+        }
+        asm_put(obj, 232)
+        off = asm_cur_len(obj)
+        kind = 4
+        if starts_with(sym, ".") {
+            kind = 2
+        }
+        asm_add_reloc(obj, obj.cur, off, sym, kind, -4)
+        asm_put4(obj, 0)
+        return
+    }
+    if mnem == "jmp" or mnem == "je" or mnem == "jne" or mnem == "jge" or mnem == "jg" or mnem == "jl" or mnem == "jle" or mnem == "jb" or mnem == "jbe" or mnem == "ja" or mnem == "jae" {
+        if op1.kind != 7 {
+            asm_error("unsupported branch target")
+        }
+        cc = -1
+        if mnem == "je" {
+            cc = 4
+        } else if mnem == "jne" {
+            cc = 5
+        } else if mnem == "jl" {
+            cc = 12
+        } else if mnem == "jge" {
+            cc = 13
+        } else if mnem == "jle" {
+            cc = 14
+        } else if mnem == "jg" {
+            cc = 15
+        } else if mnem == "jb" {
+            cc = 2
+        } else if mnem == "jae" {
+            cc = 3
+        } else if mnem == "jbe" {
+            cc = 6
+        } else if mnem == "ja" {
+            cc = 7
+        }
+        if mnem == "jmp" {
+            asm_put(obj, 233)
+        } else {
+            asm_put(obj, 15)
+            asm_put(obj, 128 + cc)
+        }
+        off = asm_cur_len(obj)
+        asm_add_reloc(obj, obj.cur, off, op1.text, 2, -4)
+        asm_put4(obj, 0)
+        return
+    }
+    if mnem == "mov" {
+        asm_encode_mov(obj, op1, op2)
+        return
+    }
+    if mnem == "movq" {
+        asm_encode_movq(obj, op1, op2)
+        return
+    }
+    if mnem == "lea" {
+        if op1.kind != 1 or op2.kind != 5 {
+            asm_error("unsupported lea operands")
+        }
+        asm_emit_rex(obj, 0, 1, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+        asm_put(obj, 141)
+        asm_emit_mem(obj, op1.reg, op2.mem, 0)
+        return
+    }
+    if mnem == "movsxd" {
+        if (op1.kind != 1 and op1.kind != 2) or (op2.kind != 5 and op2.kind != 2) {
+            asm_error("unsupported movsxd operands")
+        }
+        w = 0
+        if op1.kind == 1 {
+            w = 1
+        }
+        if op2.kind == 5 {
+            asm_emit_rex(obj, 0, w, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+            asm_put(obj, 99)
+            asm_emit_mem(obj, op1.reg, op2.mem, 0)
+        } else {
+            asm_emit_rex(obj, 0, w, op1.reg, 0, op2.reg)
+            asm_put(obj, 99)
+            asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+        }
+        return
+    }
+    if mnem == "movzx" {
+        if (op1.kind != 1 and op1.kind != 2) or (op2.kind != 3 and op2.kind != 5) {
+            asm_error("unsupported movzx operands")
+        }
+        w = 0
+        if op1.kind == 1 {
+            w = 1
+        }
+        if op2.kind == 5 {
+            asm_emit_rex(obj, 0, w, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+            asm_put(obj, 15)
+            asm_put(obj, 182)
+            asm_emit_mem(obj, op1.reg, op2.mem, 0)
+        } else {
+            force = 0
+            if op2.kind == 3 {
+                force = 1
+            }
+            asm_emit_rex(obj, force, w, op1.reg, 0, op2.reg)
+            asm_put(obj, 15)
+            asm_put(obj, 182)
+            asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+        }
+        return
+    }
+    if mnem == "add" {
+        asm_encode_alu(obj, op1, op2, 2, 3, 0)
+        return
+    }
+    if mnem == "or" {
+        asm_encode_alu(obj, op1, op2, 10, 11, 1)
+        return
+    }
+    if mnem == "and" {
+        asm_encode_alu(obj, op1, op2, 34, 35, 4)
+        return
+    }
+    if mnem == "sub" {
+        asm_encode_alu(obj, op1, op2, 42, 43, 5)
+        return
+    }
+    if mnem == "xor" {
+        asm_encode_alu(obj, op1, op2, 50, 51, 6)
+        return
+    }
+    if mnem == "cmp" {
+        asm_encode_alu(obj, op1, op2, 58, 59, 7)
+        return
+    }
+    if mnem == "imul" {
+        if (op1.kind != 1 and op1.kind != 2) or (op2.kind != 1 and op2.kind != 2 and op2.kind != 5) {
+            asm_error("unsupported imul operands")
+        }
+        w = 0
+        if op1.kind == 1 {
+            w = 1
+        }
+        if op2.kind == 5 {
+            asm_emit_rex(obj, 0, w, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+            asm_put(obj, 15)
+            asm_put(obj, 175)
+            asm_emit_mem(obj, op1.reg, op2.mem, 0)
+        } else {
+            asm_emit_rex(obj, 0, w, op1.reg, 0, op2.reg)
+            asm_put(obj, 15)
+            asm_put(obj, 175)
+            asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+        }
+        return
+    }
+    if mnem == "idiv" or mnem == "neg" {
+        if op1.kind != 1 and op1.kind != 2 and op1.kind != 3 {
+            asm_error("unsupported " + mnem)
+        }
+        size = asm_op_size(op1)
+        w = 0
+        if size == 8 {
+            w = 1
+        }
+        ext = 7
+        if mnem == "neg" {
+            ext = 3
+        }
+        force = 0
+        if size == 1 {
+            force = 1
+        }
+        asm_emit_rex(obj, force, w, 0, 0, op1.reg)
+        if size == 1 {
+            asm_put(obj, 246)
+        } else {
+            asm_put(obj, 247)
+        }
+        asm_put(obj, 192 | (ext << 3) | (op1.reg & 7))
+        return
+    }
+    if mnem == "shl" or mnem == "sar" {
+        if op1.kind != 1 and op1.kind != 2 and op1.kind != 3 {
+            asm_error("unsupported shift destination")
+        }
+        size = asm_op_size(op1)
+        w = 0
+        if size == 8 {
+            w = 1
+        }
+        ext = 4
+        if mnem == "sar" {
+            ext = 7
+        }
+        force = 0
+        if size == 1 {
+            force = 1
+        }
+        if op2.kind == 3 and op2.reg == 1 {
+            asm_emit_rex(obj, force, w, 0, 0, op1.reg)
+            if size == 1 {
+                asm_put(obj, 210)
+            } else {
+                asm_put(obj, 211)
+            }
+            asm_put(obj, 192 | (ext << 3) | (op1.reg & 7))
+            return
+        }
+        if op2.kind == 6 {
+            asm_emit_rex(obj, force, w, 0, 0, op1.reg)
+            if size == 1 {
+                asm_put(obj, 192)
+            } else {
+                asm_put(obj, 193)
+            }
+            asm_put(obj, 192 | (ext << 3) | (op1.reg & 7))
+            asm_put(obj, op2.imm & 255)
+            return
+        }
+        asm_error("unsupported shift count")
+    }
+    if mnem == "btc" {
+        if op1.kind != 1 and op1.kind != 2 {
+            asm_error("unsupported btc destination")
+        }
+        w = 0
+        if op1.kind == 1 {
+            w = 1
+        }
+        if op2.kind == 6 {
+            asm_emit_rex(obj, 0, w, 0, 0, op1.reg)
+            asm_put(obj, 15)
+            asm_put(obj, 186)
+            asm_put(obj, 248 | (op1.reg & 7))
+            asm_put(obj, op2.imm & 255)
+            return
+        }
+        asm_error("unsupported btc operands")
+    }
+    cc = -1
+    if mnem == "sete" { cc = 4 }
+    else if mnem == "setne" { cc = 5 }
+    else if mnem == "setl" { cc = 12 }
+    else if mnem == "setge" { cc = 13 }
+    else if mnem == "setle" { cc = 14 }
+    else if mnem == "setg" { cc = 15 }
+    else if mnem == "setb" { cc = 2 }
+    else if mnem == "setae" { cc = 3 }
+    else if mnem == "setbe" { cc = 6 }
+    else if mnem == "seta" { cc = 7 }
+    else if mnem == "setp" { cc = 10 }
+    else if mnem == "setnp" { cc = 11 }
+    if cc >= 0 {
+        asm_encode_setcc(obj, op1, cc)
+        return
+    }
+    if mnem == "addsd" {
+        asm_encode_sse(obj, op1, op2, 88)
+        return
+    }
+    if mnem == "mulsd" {
+        asm_encode_sse(obj, op1, op2, 89)
+        return
+    }
+    if mnem == "subsd" {
+        asm_encode_sse(obj, op1, op2, 92)
+        return
+    }
+    if mnem == "divsd" {
+        asm_encode_sse(obj, op1, op2, 94)
+        return
+    }
+    if mnem == "ucomisd" {
+        asm_encode_sse(obj, op1, op2, 46)
+        return
+    }
+    if mnem == "cvttsd2si" {
+        if (op1.kind != 1 and op1.kind != 2) or (op2.kind != 4 and op2.kind != 5) {
+            asm_error("unsupported cvttsd2si operands")
+        }
+        w = 0
+        if op1.kind == 1 {
+            w = 1
+        }
+        asm_put(obj, 242)
+        if op2.kind == 4 {
+            asm_emit_rex(obj, 0, w, op1.reg, 0, op2.reg)
+            asm_put(obj, 15)
+            asm_put(obj, 44)
+            asm_put(obj, 192 | ((op1.reg & 7) << 3) | (op2.reg & 7))
+        } else {
+            asm_emit_rex(obj, 0, w, op1.reg, asm_mem_x(op2.mem), asm_mem_b(op2.mem))
+            asm_put(obj, 15)
+            asm_put(obj, 44)
+            asm_emit_mem(obj, op1.reg, op2.mem, 0)
+        }
+        return
+    }
+    asm_error("unsupported instruction '" + mnem + "'")
+}
+
+asm_define_label(obj: AsmObject, name: str) {
+    if has(obj.idx, name) {
+        asm_error("duplicate label '" + name + "'")
+    }
+    label = AsmLabel { name: name, sec: obj.cur, off: asm_cur_len(obj) }
+    obj.idx[name] = len(obj.labels)
+    push(obj.labels, label)
+}
+
+asm_align_current(obj: AsmObject, alignment: int) {
+    if alignment <= 1 {
+        return
+    }
+    while asm_cur_len(obj) % alignment != 0 {
+        asm_put(obj, 0)
+    }
+}
+
+asm_directive_asciz(obj: AsmObject, p: ptr, start: int, length: int) {
+    i = start
+    if i >= length or load_u8(ptr_add(p, i)) != 34 {
+        asm_error("expected string after .asciz")
+    }
+    i = i + 1
+    while i < length {
+        c = load_u8(ptr_add(p, i))
+        if c == 34 {
+            asm_put(obj, 0)
+            return
+        }
+        if c == 92 {
+            i = i + 1
+            if i >= length {
+                asm_error("unterminated escape in .asciz")
+            }
+            e = load_u8(ptr_add(p, i))
+            if e == 110 {
+                asm_put(obj, 10)
+                i = i + 1
+            } else if e == 116 {
+                asm_put(obj, 9)
+                i = i + 1
+            } else if e == 114 {
+                asm_put(obj, 13)
+                i = i + 1
+            } else if e == 92 {
+                asm_put(obj, 92)
+                i = i + 1
+            } else if e == 34 {
+                asm_put(obj, 34)
+                i = i + 1
+            } else if e >= 48 and e <= 55 {
+                value = 0
+                count = 0
+                while count < 3 and i < length {
+                    d = load_u8(ptr_add(p, i))
+                    if d < 48 or d > 55 {
+                        break
+                    }
+                    value = value * 8 + (d - 48)
+                    i = i + 1
+                    count = count + 1
+                }
+                asm_put(obj, value & 255)
+            } else if e == 120 {
+                i = i + 1
+                value = 0
+                count = 0
+                while count < 2 and i < length {
+                    d = load_u8(ptr_add(p, i))
+                    digit = -1
+                    if d >= 48 and d <= 57 {
+                        digit = d - 48
+                    } else if d >= 97 and d <= 102 {
+                        digit = d - 97 + 10
+                    } else if d >= 65 and d <= 70 {
+                        digit = d - 65 + 10
+                    }
+                    if digit < 0 {
+                        break
+                    }
+                    value = value * 16 + digit
+                    i = i + 1
+                    count = count + 1
+                }
+                asm_put(obj, value & 255)
+            } else {
+                asm_error("unknown escape in .asciz")
+            }
+        } else {
+            asm_put(obj, c)
+            i = i + 1
+        }
+    }
+    asm_error("unterminated string in .asciz")
+}
+
+asm_directive_quad(obj: AsmObject, line: str, p: ptr, start: int, length: int) {
+    end = asm_token_end(p, start, length)
+    if end <= start {
+        asm_error("missing value after .quad")
+    }
+    c = load_u8(ptr_add(p, start))
+    if c == 45 or (c >= 48 and c <= 57) {
+        value = asm_parse_int(p, start, end)
+        asm_put8(obj, value)
+        return
+    }
+    sym = substr(line, start, end - start)
+    off = asm_cur_len(obj)
+    asm_add_reloc(obj, obj.cur, off, sym, 1, 0)
+    asm_put8(obj, 0)
+}
+
+asm_directive_double(obj: AsmObject, line: str, p: ptr, start: int, length: int) {
+    end = asm_token_end(p, start, length)
+    if end <= start {
+        asm_error("missing value after .double")
+    }
+    text = substr(line, start, end - start)
+    value = a_strtod(text, null)
+    temp = a_malloc(8)
+    if temp == null {
+        asm_error("out of memory")
+    }
+    store_f64(temp, value)
+    bits = load_i64(temp)
+    a_free(temp)
+    asm_put8(obj, bits)
+}
+
+asm_process_directive(obj: AsmObject, line: str, dir: str, start: int, pass: int) {
+    p = str_as_ptr(line)
+    n = a_strlen(line)
+    s = asm_skip_ws(p, start, n)
+    if dir == ".intel_syntax" {
+        return
+    }
+    if dir == ".text" {
+        obj.cur = 0
+        return
+    }
+    if dir == ".data" {
+        obj.cur = 2
+        return
+    }
+    if dir == ".globl" {
+        end = asm_token_end(p, s, n)
+        if end <= s {
+            asm_error("missing symbol after .globl")
+        }
+        name = substr(line, s, end - s)
+        if pass == 1 and not has(obj.gset, name) {
+            obj.gset[name] = true
+            push(obj.globals, name)
+        }
+        return
+    }
+    if dir == ".align" {
+        end = asm_token_end(p, s, n)
+        value = asm_parse_int(p, s, end)
+        asm_align_current(obj, value)
+        return
+    }
+    if dir == ".section" {
+        end = asm_token_end(p, s, n)
+        secname = substr(line, s, end - s)
+        if starts_with(secname, ".rodata") {
+            obj.cur = 1
+        } else if starts_with(secname, ".data") {
+            obj.cur = 2
+        } else if starts_with(secname, ".text") {
+            obj.cur = 0
+        } else {
+            obj.cur = 3
+        }
+        return
+    }
+    if dir == ".asciz" {
+        asm_directive_asciz(obj, p, s, n)
+        return
+    }
+    if dir == ".quad" {
+        asm_directive_quad(obj, line, p, s, n)
+        return
+    }
+    if dir == ".double" {
+        asm_directive_double(obj, line, p, s, n)
+        return
+    }
+    asm_error("unsupported directive '" + dir + "'")
+}
+
+asm_process_line(obj: AsmObject, line: str, pass: int) {
+    p = str_as_ptr(line)
+    n = a_strlen(line)
+    i = asm_skip_ws(p, 0, n)
+    if i >= n {
+        return
+    }
+    j = i
+    while j < n {
+        c = load_u8(ptr_add(p, j))
+        if c == 32 or c == 9 or c == 13 or c == 58 {
+            break
+        }
+        j = j + 1
+    }
+    if j < n and load_u8(ptr_add(p, j)) == 58 {
+        name = substr(line, i, j - i)
+        if pass == 1 {
+            asm_define_label(obj, name)
+        }
+        return
+    }
+    token = substr(line, i, j - i)
+    if load_u8(ptr_add(p, i)) == 46 {
+        asm_process_directive(obj, line, token, j, pass)
+    } else {
+        asm_insn(obj, token, line, j)
+    }
+}
+
+asm_pass(obj: AsmObject, lines: [str], pass: int) {
+    obj.cur = 0
+    for line in lines {
+        asm_process_line(obj, line, pass)
+    }
+}
+
+asm_assemble(assembly: str) AsmObject {
+    obj = AsmObject {
+        text: asm_buf_new(),
+        rodata: asm_buf_new(),
+        data: asm_buf_new(),
+        relocs: [],
+        labels: [],
+        idx: {},
+        globals: [],
+        gset: {},
+        cur: 0
+    }
+    lines = split(assembly, "\n")
+    asm_pass(obj, lines, 1)
+    obj.text.length = 0
+    obj.rodata.length = 0
+    obj.data.length = 0
+    obj.cur = 0
+    obj.relocs = []
+    asm_pass(obj, lines, 2)
+    return obj
+}

@@ -1,0 +1,41 @@
+// Kaze runtime written in Kaze (M21). No dependency on src/runtime.c or gcc.
+
+use "rt_gc.kz"
+use "rt_col.kz"
+use "rt_str.kz"
+use "rt_io.kz"
+use "rt_json.kz"
+
+extern "malloc" c_malloc(size: int) ptr
+extern "realloc" c_realloc(pointer: ptr, size: int) ptr
+extern "free" c_free(pointer: ptr)
+extern "memcpy" c_memcpy(dst: ptr, src: ptr, count: int) ptr
+extern "memmove" c_memmove(dst: ptr, src: ptr, count: int) ptr
+extern "memset" c_memset(dst: ptr, value: int, count: int) ptr
+extern "strlen" c_strlen(text: str) int
+extern "strcmp" c_strcmp(left: str, right: str) int
+extern "strncmp" c_strncmp(left: str, right: str, count: int) int
+extern "strstr" c_strstr(text: str, needle: str) ptr
+extern "strtoll" c_strtoll(text: str, end: ptr, base: int) int
+extern "strtod" c_strtod(text: str, end: ptr) float
+extern "__errno_location" c_errno_location() ptr
+extern "gcvt" c_gcvt(value: float, ndigits: int, buffer: ptr) ptr
+extern "fopen" c_fopen(path: str, mode: str) ptr
+extern "fread" c_fread(dst: ptr, size: int, count: int, stream: ptr) int
+extern "fwrite" c_fwrite(src: ptr, size: int, count: int, stream: ptr) int
+extern "fclose" c_fclose(stream: ptr) int
+extern "ferror" c_ferror(stream: ptr) int
+extern "access" c_access(path: str, mode: int) int
+extern "getenv" c_getenv(name: str) ptr
+extern "exit" c_exit(code: int)
+extern "raise" c_raise(signal: int) int
+extern "_Exit" c_Exit(code: int)
+extern "popen" c_popen(command: str, mode: str) ptr
+extern "pclose" c_pclose(stream: ptr) int
+extern "system" c_system(command: str) int
+extern "fflush" c_fflush(stream: ptr) int
+extern "write" c_write(fd: int, buffer: ptr, count: int) int
+extern "read" c_read(fd: int, buffer: ptr, count: int) int
+extern "kaze_gc_current_sp" kaze_gc_current_sp() int
+extern "kaze_gc_scan_regs_and_stack" kaze_gc_scan_regs_and_stack(callback: ptr)
+extern "kaze_float_to_int_asm" kaze_float_to_int_asm(value: float) int

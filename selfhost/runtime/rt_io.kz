@@ -1,0 +1,352 @@
+// Process arguments, environment, file I/O, process execution and printing.
+
+kaze_argc_stored: int = 0
+kaze_argv_stored: ptr = null
+kaze_argv_root_slot: ptr = null
+
+kaze_write_bytes(fd: int, buffer: ptr, count: int) {
+    offset = 0
+    while offset < count {
+        written = c_write(fd, ptr_add(buffer, offset), count - offset)
+        if written <= 0 {
+            break
+        }
+        offset = offset + written
+    }
+}
+
+kaze_write_cstr(fd: int, text: str) {
+    kaze_write_bytes(fd, str_as_ptr(text), c_strlen(text))
+}
+
+kaze_fail(message: str) {
+    kaze_write_cstr(2, "kaze: ")
+    kaze_write_cstr(2, message)
+    kaze_write_cstr(2, "\n")
+    c_exit(1)
+}
+
+kaze_file_error(action: str, path: str) {
+    kaze_write_cstr(2, "kaze: cannot ")
+    kaze_write_cstr(2, action)
+    kaze_write_cstr(2, " file '")
+    kaze_write_cstr(2, path)
+    kaze_write_cstr(2, "'\n")
+    c_exit(1)
+}
+
+kaze_init_args(argc: int, argv: ptr) {
+    if not kaze_gc_state_ready {
+        kaze_gc_head = null
+        kaze_gc_bytes = 0
+        kaze_gc_threshold = 4194304
+        kaze_gc_table_count = 0
+        kaze_gc_mark_count = 0
+        kaze_gc_root_count = 0
+        kaze_gc_pause_depth = 0
+        kaze_gc_state_ready = true
+    }
+    kaze_argc_stored = argc
+    kaze_argv_stored = argv
+    if kaze_argv_root_slot == null {
+        kaze_argv_root_slot = c_malloc(8)
+        if kaze_argv_root_slot == null {
+            kaze_fail("out of memory")
+        }
+        store_ptr(kaze_argv_root_slot, argv)
+        kaze_gc_add_root(kaze_argv_root_slot)
+    } else {
+        store_ptr(kaze_argv_root_slot, argv)
+    }
+    kaze_gc_stack_bottom = kaze_gc_current_sp() + 256
+}
+
+kaze_args() ptr {
+    list = kaze_list_new(kaze_argc_stored)
+    i = 0
+    while i < kaze_argc_stored {
+        item = load_ptr(ptr_add(kaze_argv_stored, i * 8))
+        kaze_list_push(list, to_int(item))
+        i = i + 1
+    }
+    return list
+}
+
+kaze_env(name: str) str {
+    value = c_getenv(name)
+    if value == null {
+        return ""
+    }
+    return ptr_as_str(value)
+}
+
+kaze_exit(code: int) {
+    c_exit(code)
+}
+
+kaze_div_trap() {
+    c_raise(8)
+    c_Exit(136)
+}
+
+kaze_read_stream(stream: ptr) str {
+    capacity = 4096
+    length = 0
+    buffer = kaze_alloc_atomic(capacity)
+    while true {
+        read_count = c_fread(ptr_add(buffer, length), 1, capacity - length - 1, stream)
+        if read_count <= 0 {
+            break
+        }
+        length = length + read_count
+        if length + 1 >= capacity {
+            capacity = capacity * 2
+            buffer = kaze_realloc(buffer, capacity)
+        }
+    }
+    if c_ferror(stream) != 0 {
+        kaze_fail("read error")
+    }
+    store_u8(ptr_add(buffer, length), 0)
+    return ptr_as_str(buffer)
+}
+
+kaze_read_file(path: str) str {
+    file = c_fopen(path, "rb")
+    if file == null {
+        kaze_file_error("read", path)
+    }
+    content = kaze_read_stream(file)
+    c_fclose(file)
+    return content
+}
+
+kaze_write_file(path: str, content: str) {
+    file = c_fopen(path, "wb")
+    if file == null {
+        kaze_file_error("write", path)
+    }
+    length = c_strlen(content)
+    if length > 0 {
+        written = c_fwrite(str_as_ptr(content), 1, length, file)
+        if written != length {
+            c_fclose(file)
+            kaze_file_error("write", path)
+        }
+    }
+    if c_fclose(file) != 0 {
+        kaze_file_error("write", path)
+    }
+}
+
+kaze_file_exists(path: str) int {
+    if c_access(path, 0) == 0 {
+        return 1
+    }
+    return 0
+}
+
+kaze_read_lines(path: str) ptr {
+    text = kaze_read_file(path)
+    list = kaze_list_new(4)
+    p = str_as_ptr(text)
+    start = 0
+    cursor = 0
+    while true {
+        c = load_u8(ptr_add(p, cursor))
+        if c == 10 {
+            stop = cursor
+            if stop > start and load_u8(ptr_add(p, stop - 1)) == 13 {
+                stop = stop - 1
+            }
+            length = stop - start
+            line = kaze_alloc_atomic(length + 1)
+            if length > 0 {
+                c_memcpy(line, ptr_add(p, start), length)
+            }
+            store_u8(ptr_add(line, length), 0)
+            kaze_list_push(list, to_int(line))
+            start = cursor + 1
+        } else if c == 0 {
+            if cursor > start {
+                stop = cursor
+                if stop > start and load_u8(ptr_add(p, stop - 1)) == 13 {
+                    stop = stop - 1
+                }
+                length = stop - start
+                line = kaze_alloc_atomic(length + 1)
+                if length > 0 {
+                    c_memcpy(line, ptr_add(p, start), length)
+                }
+                store_u8(ptr_add(line, length), 0)
+                kaze_list_push(list, to_int(line))
+            }
+            break
+        }
+        cursor = cursor + 1
+    }
+    return list
+}
+
+kaze_read_stdin() str {
+    capacity = 4096
+    length = 0
+    buffer = kaze_alloc_atomic(capacity)
+    while true {
+        read_count = c_read(0, ptr_add(buffer, length), capacity - length - 1)
+        if read_count < 0 {
+            kaze_fail("read error")
+        }
+        if read_count == 0 {
+            break
+        }
+        length = length + read_count
+        if length + 1 >= capacity {
+            capacity = capacity * 2
+            buffer = kaze_realloc(buffer, capacity)
+        }
+    }
+    store_u8(ptr_add(buffer, length), 0)
+    return ptr_as_str(buffer)
+}
+
+kaze_print_int(value: int) {
+    kaze_print_str(kaze_int_to_str(value))
+}
+
+kaze_print_bool(value: int) {
+    if value != 0 {
+        kaze_write_cstr(1, "true\n")
+    } else {
+        kaze_write_cstr(1, "false\n")
+    }
+}
+
+kaze_print_str(text: str) {
+    kaze_write_cstr(1, text)
+    kaze_write_cstr(1, "\n")
+}
+
+kaze_print_ptr(value: int) {
+    buffer = kaze_alloc_atomic(32)
+    store_u8(buffer, 48)
+    store_u8(ptr_add(buffer, 1), 120)
+    v = value
+    count = 0
+    if v == 0 {
+        store_u8(ptr_add(buffer, 2), 48)
+        count = 1
+    } else {
+        while count < 16 and v != 0 {
+            nibble = v & 15
+            if nibble < 10 {
+                store_u8(ptr_add(buffer, 2 + count), 48 + nibble)
+            } else {
+                store_u8(ptr_add(buffer, 2 + count), 87 + nibble)
+            }
+            v = v >> 4
+            count = count + 1
+        }
+    }
+    i = 0
+    j = count - 1
+    while i < j {
+        a = load_u8(ptr_add(buffer, 2 + i))
+        b = load_u8(ptr_add(buffer, 2 + j))
+        store_u8(ptr_add(buffer, 2 + i), b)
+        store_u8(ptr_add(buffer, 2 + j), a)
+        i = i + 1
+        j = j - 1
+    }
+    store_u8(ptr_add(buffer, 2 + count), 0)
+    kaze_print_str(ptr_as_str(buffer))
+}
+
+kaze_print_float(value: float) {
+    kaze_print_str(kaze_float_to_str(value))
+}
+
+kaze_eprint_int(value: int) {
+    kaze_write_cstr(2, kaze_int_to_str(value))
+    kaze_write_cstr(2, "\n")
+}
+
+kaze_eprint_bool(value: int) {
+    if value != 0 {
+        kaze_write_cstr(2, "true\n")
+    } else {
+        kaze_write_cstr(2, "false\n")
+    }
+}
+
+kaze_eprint_str(text: str) {
+    kaze_write_cstr(2, text)
+    kaze_write_cstr(2, "\n")
+}
+
+kaze_eprint_ptr(value: int) {
+    buffer = kaze_alloc_atomic(32)
+    store_u8(buffer, 48)
+    store_u8(ptr_add(buffer, 1), 120)
+    v = value
+    count = 0
+    if v == 0 {
+        store_u8(ptr_add(buffer, 2), 48)
+        count = 1
+    } else {
+        while count < 16 and v != 0 {
+            nibble = v & 15
+            if nibble < 10 {
+                store_u8(ptr_add(buffer, 2 + count), 48 + nibble)
+            } else {
+                store_u8(ptr_add(buffer, 2 + count), 87 + nibble)
+            }
+            v = v >> 4
+            count = count + 1
+        }
+    }
+    i = 0
+    j = count - 1
+    while i < j {
+        a = load_u8(ptr_add(buffer, 2 + i))
+        b = load_u8(ptr_add(buffer, 2 + j))
+        store_u8(ptr_add(buffer, 2 + i), b)
+        store_u8(ptr_add(buffer, 2 + j), a)
+        i = i + 1
+        j = j - 1
+    }
+    store_u8(ptr_add(buffer, 2 + count), 0)
+    kaze_write_cstr(2, ptr_as_str(buffer))
+    kaze_write_cstr(2, "\n")
+}
+
+kaze_eprint_float(value: float) {
+    kaze_write_cstr(2, kaze_float_to_str(value))
+    kaze_write_cstr(2, "\n")
+}
+
+kaze_exec(command: str) str {
+    c_fflush(null)
+    pipe = c_popen(command, "r")
+    if pipe == null {
+        kaze_fail("failed to run command")
+    }
+    output = kaze_read_stream(pipe)
+    status = c_pclose(pipe)
+    if status == -1 or (status & 127) != 0 or ((status >> 8) & 255) != 0 {
+        kaze_write_cstr(2, "kaze: command failed: ")
+        kaze_write_cstr(2, command)
+        kaze_write_cstr(2, "\n")
+        c_exit(1)
+    }
+    return output
+}
+
+kaze_exec_code(command: str) int {
+    c_fflush(null)
+    status = c_system(command)
+    if status == -1 or (status & 127) != 0 {
+        return -1
+    }
+    return (status >> 8) & 255
+}

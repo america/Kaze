@@ -32,17 +32,325 @@ static void kaze_fail(const char *message) {
     exit(1);
 }
 
-static void *kaze_alloc(size_t size) {
-    void *pointer = malloc(size);
-    if (pointer == NULL) {
+/* ---- M20: self-contained conservative mark & sweep GC ---- */
+
+#define KAZE_GC_HEADER_SIZE 32u
+#define KAZE_GC_FLAG_MARKED 1u
+#define KAZE_GC_FLAG_ATOMIC 2u
+#define KAZE_GC_INITIAL_THRESHOLD (4u * 1024u * 1024u)
+#define KAZE_GC_STACK_MARGIN 256u
+
+/* The collector must never be inlined: it has to run in its own frame so the
+ * register copy below captures every callee-saved register of its callers.
+ * `noipa` also stops GCC from telling callers that a caller-saved register is
+ * preserved across an allocation (IPA register allocation would otherwise
+ * hide a live pointer from the conservative stack scan). */
+#if defined(__GNUC__) && !defined(__clang__)
+#define KAZE_GC_NOIPA __attribute__((noinline, noipa))
+#else
+#define KAZE_GC_NOIPA __attribute__((noinline))
+#endif
+
+typedef struct KazeGcHeader {
+    struct KazeGcHeader *next;
+    uint64_t size;
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t padding;
+} KazeGcHeader;
+
+static KazeGcHeader *kaze_gc_head = NULL;
+static uint64_t kaze_gc_bytes_allocated = 0;
+static uint64_t kaze_gc_threshold = KAZE_GC_INITIAL_THRESHOLD;
+static char *kaze_gc_stack_bottom = NULL;
+static void **kaze_gc_roots = NULL;
+static size_t kaze_gc_root_count = 0;
+static size_t kaze_gc_root_capacity = 0;
+static int kaze_gc_state_ready = 0;
+static int kaze_gc_argv_root_registered = 0;
+static KazeGcHeader **kaze_gc_table = NULL;
+static size_t kaze_gc_table_count = 0;
+static size_t kaze_gc_table_capacity = 0;
+static KazeGcHeader **kaze_gc_mark_stack = NULL;
+static size_t kaze_gc_mark_count = 0;
+static size_t kaze_gc_mark_capacity = 0;
+
+static char *kaze_gc_payload(KazeGcHeader *header) {
+    return (char *)header + KAZE_GC_HEADER_SIZE;
+}
+
+static void kaze_gc_table_reserve(size_t needed) {
+    if (needed <= kaze_gc_table_capacity) {
+        return;
+    }
+    size_t capacity = kaze_gc_table_capacity == 0 ? 256 : kaze_gc_table_capacity;
+    while (capacity < needed) {
+        capacity *= 2;
+    }
+    KazeGcHeader **grown =
+        (KazeGcHeader **)realloc(kaze_gc_table, capacity * sizeof(KazeGcHeader *));
+    if (grown == NULL) {
         kaze_fail("out of memory");
     }
-    return pointer;
+    kaze_gc_table = grown;
+    kaze_gc_table_capacity = capacity;
+}
+
+static void kaze_gc_mark_reserve(size_t needed) {
+    if (needed <= kaze_gc_mark_capacity) {
+        return;
+    }
+    size_t capacity = kaze_gc_mark_capacity == 0 ? 256 : kaze_gc_mark_capacity;
+    while (capacity < needed) {
+        capacity *= 2;
+    }
+    KazeGcHeader **grown =
+        (KazeGcHeader **)realloc(kaze_gc_mark_stack, capacity * sizeof(KazeGcHeader *));
+    if (grown == NULL) {
+        kaze_fail("out of memory");
+    }
+    kaze_gc_mark_stack = grown;
+    kaze_gc_mark_capacity = capacity;
+}
+
+static int kaze_gc_compare(const void *left, const void *right) {
+    uintptr_t a = (uintptr_t)kaze_gc_payload(*(KazeGcHeader *const *)left);
+    uintptr_t b = (uintptr_t)kaze_gc_payload(*(KazeGcHeader *const *)right);
+    if (a < b) {
+        return -1;
+    }
+    if (a > b) {
+        return 1;
+    }
+    return 0;
+}
+
+static void kaze_gc_build_table(void) {
+    size_t count = 0;
+    for (KazeGcHeader *header = kaze_gc_head; header != NULL; header = header->next) {
+        count++;
+    }
+    kaze_gc_table_reserve(count);
+    size_t index = 0;
+    for (KazeGcHeader *header = kaze_gc_head; header != NULL; header = header->next) {
+        kaze_gc_table[index++] = header;
+    }
+    kaze_gc_table_count = index;
+    qsort(kaze_gc_table, index, sizeof(KazeGcHeader *), kaze_gc_compare);
+}
+
+/* Maps any address inside a managed payload (base or interior) to its header. */
+static KazeGcHeader *kaze_gc_find(uintptr_t value) {
+    if (value < KAZE_GC_HEADER_SIZE || kaze_gc_table_count == 0) {
+        return NULL;
+    }
+    size_t low = 0;
+    size_t high = kaze_gc_table_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        uintptr_t start = (uintptr_t)kaze_gc_payload(kaze_gc_table[middle]);
+        if (start <= value) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if (low == 0) {
+        return NULL;
+    }
+    KazeGcHeader *header = kaze_gc_table[low - 1];
+    uintptr_t start = (uintptr_t)kaze_gc_payload(header);
+    if (value - start < (uintptr_t)header->size) {
+        return header;
+    }
+    return NULL;
+}
+
+static void kaze_gc_mark_header(KazeGcHeader *header) {
+    if (header->flags & KAZE_GC_FLAG_MARKED) {
+        return;
+    }
+    header->flags |= KAZE_GC_FLAG_MARKED;
+    kaze_gc_mark_reserve(kaze_gc_mark_count + 1);
+    kaze_gc_mark_stack[kaze_gc_mark_count++] = header;
+}
+
+static void kaze_gc_mark_value(uintptr_t value) {
+    if (value < 4096) {
+        return;
+    }
+    KazeGcHeader *header = kaze_gc_find(value);
+    if (header != NULL) {
+        kaze_gc_mark_header(header);
+    }
+}
+
+/* Unlink and release one object. Used by `kaze_realloc`; the sweep path walks
+ * the list directly instead. */
+static void kaze_gc_release(KazeGcHeader *header) {
+    KazeGcHeader **link = &kaze_gc_head;
+    while (*link != NULL) {
+        if (*link == header) {
+            *link = header->next;
+            if (kaze_gc_bytes_allocated >= header->size) {
+                kaze_gc_bytes_allocated -= header->size;
+            }
+            free(header);
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+void kaze_gc_add_root(void *address) {
+    if (address == NULL) {
+        return;
+    }
+    if (kaze_gc_root_count == kaze_gc_root_capacity) {
+        size_t capacity = kaze_gc_root_capacity == 0 ? 32 : kaze_gc_root_capacity * 2;
+        void **grown = (void **)realloc(kaze_gc_roots, capacity * sizeof(void *));
+        if (grown == NULL) {
+            kaze_fail("out of memory");
+        }
+        kaze_gc_roots = grown;
+        kaze_gc_root_capacity = capacity;
+    }
+    kaze_gc_roots[kaze_gc_root_count++] = address;
+}
+
+KAZE_GC_NOIPA void kaze_gc_collect(void) {
+    volatile uintptr_t saved_registers[6];
+    uintptr_t stack_pointer;
+    __asm__ __volatile__(
+        "movq %%rbx, %0\n\t"
+        "movq %%rbp, %1\n\t"
+        "movq %%r12, %2\n\t"
+        "movq %%r13, %3\n\t"
+        "movq %%r14, %4\n\t"
+        "movq %%r15, %5\n\t"
+        : "=m"(saved_registers[0]), "=m"(saved_registers[1]),
+          "=m"(saved_registers[2]), "=m"(saved_registers[3]),
+          "=m"(saved_registers[4]), "=m"(saved_registers[5])
+        :
+        : "memory");
+    __asm__ __volatile__("movq %%rsp, %0" : "=r"(stack_pointer) : : "memory");
+
+    kaze_gc_build_table();
+    kaze_gc_mark_count = 0;
+
+    for (size_t i = 0; i < 6; i++) {
+        kaze_gc_mark_value(saved_registers[i]);
+    }
+
+    size_t root_count = kaze_gc_root_count;
+    for (size_t i = 0; i < root_count; i++) {
+        kaze_gc_mark_value(*(uintptr_t *)kaze_gc_roots[i]);
+    }
+
+    uintptr_t start = stack_pointer & ~(uintptr_t)7u;
+    uintptr_t bottom = (uintptr_t)kaze_gc_stack_bottom;
+    if (bottom > start) {
+        for (uintptr_t word = start; word + sizeof(uintptr_t) <= bottom;
+             word += sizeof(uintptr_t)) {
+            kaze_gc_mark_value(*(uintptr_t *)word);
+        }
+    }
+
+    while (kaze_gc_mark_count > 0) {
+        KazeGcHeader *header = kaze_gc_mark_stack[--kaze_gc_mark_count];
+        if (header->flags & KAZE_GC_FLAG_ATOMIC) {
+            continue;
+        }
+        uintptr_t *words = (uintptr_t *)kaze_gc_payload(header);
+        size_t word_count = (size_t)(header->size / sizeof(uintptr_t));
+        for (size_t i = 0; i < word_count; i++) {
+            kaze_gc_mark_value(words[i]);
+        }
+    }
+
+    uint64_t live_bytes = 0;
+    KazeGcHeader **link = &kaze_gc_head;
+    while (*link != NULL) {
+        KazeGcHeader *header = *link;
+        if (header->flags & KAZE_GC_FLAG_MARKED) {
+            header->flags &= ~KAZE_GC_FLAG_MARKED;
+            live_bytes += header->size;
+            link = &header->next;
+        } else {
+            *link = header->next;
+            free(header);
+        }
+    }
+    kaze_gc_table_count = 0;
+    kaze_gc_bytes_allocated = live_bytes;
+    uint64_t threshold =
+        live_bytes > (UINT64_MAX / 2) ? UINT64_MAX : live_bytes * 2;
+    if (threshold < KAZE_GC_INITIAL_THRESHOLD) {
+        threshold = KAZE_GC_INITIAL_THRESHOLD;
+    }
+    kaze_gc_threshold = threshold;
+}
+
+static void *kaze_gc_allocate(size_t size, uint32_t flags) {
+    if (size == 0) {
+        size = 1;
+    }
+    if (kaze_gc_stack_bottom == NULL) {
+        kaze_gc_stack_bottom = (char *)&size + KAZE_GC_STACK_MARGIN;
+    }
+    if (kaze_gc_bytes_allocated >= kaze_gc_threshold) {
+        kaze_gc_collect();
+    }
+    if (size > SIZE_MAX - KAZE_GC_HEADER_SIZE) {
+        kaze_fail("out of memory");
+    }
+    KazeGcHeader *header = (KazeGcHeader *)malloc(KAZE_GC_HEADER_SIZE + size);
+    if (header == NULL) {
+        kaze_fail("out of memory");
+    }
+    header->next = kaze_gc_head;
+    header->size = (uint64_t)size;
+    header->flags = flags;
+    header->reserved = 0;
+    header->padding = 0;
+    kaze_gc_head = header;
+    kaze_gc_bytes_allocated += (uint64_t)size;
+    void *payload = kaze_gc_payload(header);
+    memset(payload, 0, size);
+    return payload;
+}
+
+/* All heap values (strings, lists, maps, packs) go through the collector.
+ * Plain `kaze_alloc` payloads may contain pointers and are scanned; atomic
+ * payloads are byte buffers and are skipped during marking. */
+KAZE_GC_NOIPA void *kaze_alloc(size_t size) {
+    return kaze_gc_allocate(size, 0);
+}
+
+KAZE_GC_NOIPA void *kaze_alloc_atomic(size_t size) {
+    return kaze_gc_allocate(size, KAZE_GC_FLAG_ATOMIC);
+}
+
+KAZE_GC_NOIPA void *kaze_realloc(void *pointer, size_t size) {
+    if (pointer == NULL) {
+        return kaze_alloc(size);
+    }
+    volatile void *pin = pointer;
+    KazeGcHeader *header = ((KazeGcHeader *)pointer) - 1;
+    uint32_t flags = header->flags & KAZE_GC_FLAG_ATOMIC;
+    size_t old_size = (size_t)header->size;
+    void *fresh = kaze_gc_allocate(size, flags);
+    size_t copy = old_size < size ? old_size : size;
+    if (copy > 0) {
+        memcpy(fresh, (void *)pin, copy);
+    }
+    kaze_gc_release(header);
+    return fresh;
 }
 
 static char *kaze_strdup(const char *text) {
     size_t length = strlen(text);
-    char *copy = (char *)kaze_alloc(length + 1);
+    char *copy = (char *)kaze_alloc_atomic(length + 1);
     memcpy(copy, text, length + 1);
     return copy;
 }
@@ -65,7 +373,6 @@ void kaze_list_push(int64_t *handle, int64_t value) {
         int64_t *new_data =
             (int64_t *)kaze_alloc(sizeof(int64_t) * (size_t)new_capacity);
         memcpy(new_data, list->data, sizeof(int64_t) * (size_t)list->len);
-        free(list->data);
         list->data = new_data;
         list->cap = new_capacity;
     }
@@ -135,7 +442,6 @@ static void kaze_map_rehash(KazeMap *map, int64_t new_cap) {
         entry->chain = new_buckets[bucket];
         new_buckets[bucket] = entry;
     }
-    free(map->buckets);
     map->buckets = new_buckets;
     map->bucket_cap = new_cap;
 }
@@ -167,7 +473,6 @@ void kaze_map_set(int64_t *handle, const char *key, int64_t value) {
         KazeEntry **new_order =
             (KazeEntry **)kaze_alloc(sizeof(KazeEntry *) * (size_t)new_capacity);
         memcpy(new_order, map->order, sizeof(KazeEntry *) * (size_t)map->len);
-        free(map->order);
         map->order = new_order;
         map->order_cap = new_capacity;
     }
@@ -223,7 +528,7 @@ int64_t *kaze_split(const char *text, const char *separator) {
     const char *match = strstr(start, separator);
     while (match != NULL) {
         size_t length = (size_t)(match - start);
-        char *piece = (char *)kaze_alloc(length + 1);
+        char *piece = (char *)kaze_alloc_atomic(length + 1);
         memcpy(piece, start, length);
         piece[length] = '\0';
         kaze_list_push(list, (int64_t)(uintptr_t)piece);
@@ -256,8 +561,34 @@ static int kaze_argc_stored = 0;
 static char **kaze_argv_stored = NULL;
 
 void kaze_init_args(int argc, char **argv) {
+    /* Initialize the collector explicitly on the first call.  The static
+     * initializers above already produce this state; assigning it here keeps
+     * the "start with an empty heap and an empty root set" invariant in the
+     * same place as the stack-bottom recording, as the M20 design requires.
+     * A second call must not drop roots that were registered after the first
+     * call (the generated main wrapper registers globals right after us), so
+     * the reset only runs while the state is still untouched. */
+    if (!kaze_gc_state_ready) {
+        kaze_gc_head = NULL;
+        kaze_gc_bytes_allocated = 0;
+        kaze_gc_threshold = KAZE_GC_INITIAL_THRESHOLD;
+        kaze_gc_table_count = 0;
+        kaze_gc_mark_count = 0;
+        kaze_gc_root_count = 0;
+        kaze_gc_state_ready = 1;
+    }
     kaze_argc_stored = argc;
     kaze_argv_stored = argv;
+    /* Record the top of the live stack.  The small margin keeps the main
+     * wrapper's frame (and any inlined `kaze_init_args` locals) inside the
+     * range scanned by `kaze_gc_collect`. */
+    kaze_gc_stack_bottom = (char *)&argc + KAZE_GC_STACK_MARGIN;
+    /* Register the argv backing store exactly once; repeated calls must not
+     * grow the root set. */
+    if (!kaze_gc_argv_root_registered) {
+        kaze_gc_add_root(&kaze_argv_stored);
+        kaze_gc_argv_root_registered = 1;
+    }
 }
 
 int64_t *kaze_args(void) {
@@ -280,17 +611,13 @@ void kaze_exit(int64_t code) {
 static char *kaze_read_stream(FILE *stream) {
     size_t capacity = 4096;
     size_t length = 0;
-    char *buffer = (char *)kaze_alloc(capacity);
+    char *buffer = (char *)kaze_alloc_atomic(capacity);
     size_t read_count;
     while ((read_count = fread(buffer + length, 1, capacity - length - 1, stream)) > 0) {
         length += read_count;
         if (length + 1 >= capacity) {
             capacity *= 2;
-            char *grown = (char *)realloc(buffer, capacity);
-            if (grown == NULL) {
-                kaze_fail("out of memory");
-            }
-            buffer = grown;
+            buffer = (char *)kaze_realloc(buffer, capacity);
         }
     }
     if (ferror(stream)) {
@@ -346,7 +673,7 @@ int64_t *kaze_read_lines(const char *path) {
                 end--;
             }
             size_t length = (size_t)(end - start);
-            char *line = (char *)kaze_alloc(length + 1);
+            char *line = (char *)kaze_alloc_atomic(length + 1);
             memcpy(line, start, length);
             line[length] = '\0';
             kaze_list_push(list, (int64_t)(uintptr_t)line);
@@ -360,7 +687,7 @@ int64_t *kaze_read_lines(const char *path) {
                     end--;
                 }
                 size_t length = (size_t)(end - start);
-                char *line = (char *)kaze_alloc(length + 1);
+                char *line = (char *)kaze_alloc_atomic(length + 1);
                 memcpy(line, start, length);
                 line[length] = '\0';
                 kaze_list_push(list, (int64_t)(uintptr_t)line);
@@ -425,14 +752,14 @@ int64_t kaze_str_eq(const char *left, const char *right) {
 char *kaze_str_concat(const char *left, const char *right) {
     size_t left_length = strlen(left);
     size_t right_length = strlen(right);
-    char *result = (char *)kaze_alloc(left_length + right_length + 1);
+    char *result = (char *)kaze_alloc_atomic(left_length + right_length + 1);
     memcpy(result, left, left_length);
     memcpy(result + left_length, right, right_length + 1);
     return result;
 }
 
 char *kaze_int_to_str(int64_t value) {
-    char *buffer = (char *)kaze_alloc(32);
+    char *buffer = (char *)kaze_alloc_atomic(32);
     snprintf(buffer, 32, "%ld", (long)value);
     return buffer;
 }
@@ -483,7 +810,7 @@ const char *kaze_trim(const char *text) {
         end--;
     }
     size_t length = (size_t)(end - start);
-    char *result = (char *)kaze_alloc(length + 1);
+    char *result = (char *)kaze_alloc_atomic(length + 1);
     memcpy(result, start, length);
     result[length] = '\0';
     return result;
@@ -525,7 +852,7 @@ const char *kaze_replace(const char *text, const char *from, const char *to) {
         result_length = text_length - count * (from_length - to_length);
     }
 
-    char *result = (char *)kaze_alloc(result_length + 1);
+    char *result = (char *)kaze_alloc_atomic(result_length + 1);
     char *out = result;
     cursor = text;
     while ((match = strstr(cursor, from)) != NULL) {
@@ -569,7 +896,7 @@ void kaze_eprint_float(double value) {
 }
 
 char *kaze_float_to_str(double value) {
-    char *buffer = (char *)kaze_alloc(64);
+    char *buffer = (char *)kaze_alloc_atomic(64);
     snprintf(buffer, 64, "%g", value);
     return buffer;
 }
@@ -611,34 +938,18 @@ int64_t kaze_float_to_int(double value) {
     return (int64_t)value;
 }
 
+/* Under the collector, explicit frees are no-ops.  The symbols stay for
+ * compatibility with programs generated before M20. */
 void kaze_list_free(int64_t *handle) {
-    if (handle == NULL) {
-        return;
-    }
-    KazeList *list = (KazeList *)handle;
-    free(list->data);
-    free(list);
+    (void)handle;
 }
 
 void kaze_map_free(int64_t *handle) {
-    if (handle == NULL) {
-        return;
-    }
-    KazeMap *map = (KazeMap *)handle;
-    for (int64_t i = 0; i < map->len; i++) {
-        free(map->order[i]->key);
-        free(map->order[i]);
-    }
-    free(map->order);
-    free(map->buckets);
-    free(map);
+    (void)handle;
 }
 
 void kaze_pack_free(void *handle) {
-    if (handle == NULL) {
-        return;
-    }
-    free(handle);
+    (void)handle;
 }
 
 /* ---- M8: packs, JSON and character operations ---- */
@@ -711,7 +1022,7 @@ static void json_utf8_encode(char **out, unsigned int code) {
 
 static char *json_copy_range(const char *start, const char *end) {
     size_t length = (size_t)(end - start);
-    char *copy = (char *)kaze_alloc(length + 1);
+    char *copy = (char *)kaze_alloc_atomic(length + 1);
     memcpy(copy, start, length);
     copy[length] = '\0';
     return copy;
@@ -725,7 +1036,7 @@ static const char *json_parse_string(const char *p, JsonValue *out) {
     }
     p++;
     size_t length = strlen(p);
-    char *buffer = (char *)kaze_alloc(length + 1);
+    char *buffer = (char *)kaze_alloc_atomic(length + 1);
     char *o = buffer;
     while (*p != '\0') {
         unsigned char c = (unsigned char)*p;
@@ -739,7 +1050,6 @@ static const char *json_parse_string(const char *p, JsonValue *out) {
             return p;
         }
         if (c < 0x20) {
-            free(buffer);
             return NULL;
         }
         if (c == '\\') {
@@ -756,7 +1066,6 @@ static const char *json_parse_string(const char *p, JsonValue *out) {
                 case 'u': {
                     if (json_hex_value(p[1]) < 0 || json_hex_value(p[2]) < 0 ||
                         json_hex_value(p[3]) < 0 || json_hex_value(p[4]) < 0) {
-                        free(buffer);
                         return NULL;
                     }
                     unsigned int code =
@@ -773,7 +1082,6 @@ static const char *json_parse_string(const char *p, JsonValue *out) {
                             json_hex_value(p[3]) < 0 ||
                             json_hex_value(p[4]) < 0 ||
                             json_hex_value(p[5]) < 0) {
-                            free(buffer);
                             return NULL;
                         }
                         unsigned int low =
@@ -782,20 +1090,17 @@ static const char *json_parse_string(const char *p, JsonValue *out) {
                                            (json_hex_value(p[4]) << 4) |
                                            json_hex_value(p[5]));
                         if (low < 0xdc00 || low > 0xdfff) {
-                            free(buffer);
                             return NULL;
                         }
                         code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
                         p += 6;
                     } else if (code >= 0xdc00 && code <= 0xdfff) {
-                        free(buffer);
                         return NULL;
                     }
                     json_utf8_encode(&o, code);
                     break;
                 }
                 default:
-                    free(buffer);
                     return NULL;
             }
         } else {
@@ -803,7 +1108,6 @@ static const char *json_parse_string(const char *p, JsonValue *out) {
             p++;
         }
     }
-    free(buffer);
     return NULL;
 }
 
@@ -867,7 +1171,6 @@ static const char *json_parse_object(const char *p, JsonValue *out) {
         if (p == NULL) {
             return NULL;
         }
-        free(key.decoded);
         p = json_skip_ws(p);
         if (*p != ':') {
             return NULL;
@@ -877,9 +1180,6 @@ static const char *json_parse_object(const char *p, JsonValue *out) {
         p = json_parse_value(p, &value);
         if (p == NULL) {
             return NULL;
-        }
-        if (value.decoded != NULL) {
-            free(value.decoded);
         }
         p = json_skip_ws(p);
         if (*p == ',') {
@@ -917,9 +1217,6 @@ static const char *json_parse_array(const char *p, JsonValue *out) {
         p = json_parse_value(p, &value);
         if (p == NULL) {
             return NULL;
-        }
-        if (value.decoded != NULL) {
-            free(value.decoded);
         }
         p = json_skip_ws(p);
         if (*p == ',') {
@@ -1034,10 +1331,6 @@ const char *kaze_json_get(const char *json, const char *key) {
             }
             return json_copy_range(value.start, value.end);
         }
-        free(key_value.decoded);
-        if (value.decoded != NULL) {
-            free(value.decoded);
-        }
         p = json_skip_ws(p);
         if (*p == ',') {
             p++;
@@ -1079,10 +1372,6 @@ int64_t kaze_json_has(const char *json, const char *key) {
             kaze_fail("invalid JSON");
         }
         int found = strcmp(key_value.decoded, key) == 0;
-        free(key_value.decoded);
-        if (value.decoded != NULL) {
-            free(value.decoded);
-        }
         if (found) {
             return 1;
         }
@@ -1121,9 +1410,6 @@ int64_t *kaze_json_array(const char *json) {
         } else {
             char *text = json_copy_range(value.start, value.end);
             kaze_list_push(list, (int64_t)(uintptr_t)text);
-            if (value.decoded != NULL) {
-                free(value.decoded);
-            }
         }
         p = json_skip_ws(p);
         if (*p == ',') {
@@ -1144,10 +1430,7 @@ static void json_buffer_append(char **buffer, size_t *length, size_t *capacity,
         while (*length + count + 1 > *capacity) {
             *capacity *= 2;
         }
-        char *grown = (char *)realloc(*buffer, *capacity);
-        if (grown == NULL) {
-            kaze_fail("out of memory");
-        }
+        char *grown = (char *)kaze_realloc(*buffer, *capacity);
         *buffer = grown;
     }
     memcpy(*buffer + *length, text, count);
@@ -1192,7 +1475,7 @@ const char *kaze_json_encode_map(int64_t *handle) {
     KazeMap *map = (KazeMap *)handle;
     size_t capacity = 64;
     size_t length = 0;
-    char *buffer = (char *)kaze_alloc(capacity);
+    char *buffer = (char *)kaze_alloc_atomic(capacity);
     json_buffer_append(&buffer, &length, &capacity, "{", 1);
     for (int64_t i = 0; i < map->len; i++) {
         if (i > 0) {
@@ -1213,7 +1496,7 @@ const char *kaze_char_at(const char *text, int64_t index) {
     if (index < 0 || index >= length) {
         kaze_fail("char_at index out of range");
     }
-    char *result = (char *)kaze_alloc(2);
+    char *result = (char *)kaze_alloc_atomic(2);
     result[0] = text[index];
     result[1] = '\0';
     return result;
@@ -1225,7 +1508,7 @@ const char *kaze_substr(const char *text, int64_t start, int64_t length) {
         length > text_length - start) {
         kaze_fail("substr range out of bounds");
     }
-    char *result = (char *)kaze_alloc((size_t)length + 1);
+    char *result = (char *)kaze_alloc_atomic((size_t)length + 1);
     memcpy(result, text + start, (size_t)length);
     result[length] = '\0';
     return result;

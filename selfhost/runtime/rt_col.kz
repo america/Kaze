@@ -1,0 +1,219 @@
+// Lists, maps and ranges.
+
+kaze_list_new(capacity: int) ptr {
+    list = kaze_alloc(24)
+    if capacity < 4 {
+        capacity = 4
+    }
+    store_i64(list, 0)
+    store_i64(ptr_add(list, 8), capacity)
+    data = kaze_alloc(capacity * 8)
+    store_ptr(ptr_add(list, 16), data)
+    return list
+}
+
+kaze_list_push(handle: ptr, value: int) {
+    length = load_i64(handle)
+    capacity = load_i64(ptr_add(handle, 8))
+    if length >= capacity {
+        new_capacity = capacity * 2
+        old_data = load_ptr(ptr_add(handle, 16))
+        new_data = kaze_alloc(new_capacity * 8)
+        if length > 0 {
+            c_memcpy(new_data, old_data, length * 8)
+        }
+        store_ptr(ptr_add(handle, 16), new_data)
+        store_i64(ptr_add(handle, 8), new_capacity)
+    }
+    data = load_ptr(ptr_add(handle, 16))
+    store_i64(ptr_add(data, length * 8), value)
+    store_i64(handle, length + 1)
+}
+
+kaze_list_pop(handle: ptr) int {
+    length = load_i64(handle)
+    if length <= 0 {
+        kaze_fail("pop from empty list")
+    }
+    length = length - 1
+    store_i64(handle, length)
+    data = load_ptr(ptr_add(handle, 16))
+    return load_i64(ptr_add(data, length * 8))
+}
+
+kaze_list_len(handle: ptr) int {
+    return load_i64(handle)
+}
+
+kaze_list_get(handle: ptr, index: int) int {
+    length = load_i64(handle)
+    if index < 0 or index >= length {
+        kaze_fail("list index out of range")
+    }
+    data = load_ptr(ptr_add(handle, 16))
+    return load_i64(ptr_add(data, index * 8))
+}
+
+kaze_list_set(handle: ptr, index: int, value: int) int {
+    length = load_i64(handle)
+    if index < 0 or index >= length {
+        kaze_fail("list index out of range")
+    }
+    data = load_ptr(ptr_add(handle, 16))
+    store_i64(ptr_add(data, index * 8), value)
+    return value
+}
+
+kaze_rt_map_hash(key: str) int {
+    p = str_as_ptr(key)
+    hash = 0 - 3750763034362895579
+    i = 0
+    while true {
+        byte = load_u8(ptr_add(p, i))
+        if byte == 0 {
+            break
+        }
+        hash = hash ^ byte
+        hash = hash * 1099511628211
+        i = i + 1
+    }
+    return hash
+}
+
+kaze_rt_map_lookup(handle: ptr, key: str) ptr {
+    bucket_cap = load_i64(ptr_add(handle, 8))
+    mask = bucket_cap - 1
+    buckets = load_ptr(ptr_add(handle, 16))
+    hash = kaze_rt_map_hash(key)
+    bucket = hash & mask
+    entry = load_ptr(ptr_add(buckets, bucket * 8))
+    while entry != null {
+        entry_key = ptr_as_str(load_ptr(entry))
+        if c_strcmp(entry_key, key) == 0 {
+            return entry
+        }
+        entry = load_ptr(ptr_add(entry, 16))
+    }
+    return null
+}
+
+kaze_rt_map_rehash(handle: ptr, new_cap: int) {
+    new_buckets = kaze_alloc(new_cap * 8)
+    order = load_ptr(ptr_add(handle, 24))
+    length = load_i64(handle)
+    i = 0
+    while i < length {
+        entry = load_ptr(ptr_add(order, i * 8))
+        entry_key = ptr_as_str(load_ptr(entry))
+        bucket = kaze_rt_map_hash(entry_key) & (new_cap - 1)
+        chain = load_ptr(ptr_add(new_buckets, bucket * 8))
+        store_ptr(ptr_add(entry, 16), chain)
+        store_ptr(ptr_add(new_buckets, bucket * 8), entry)
+        i = i + 1
+    }
+    store_ptr(ptr_add(handle, 16), new_buckets)
+    store_i64(ptr_add(handle, 8), new_cap)
+}
+
+kaze_map_new() ptr {
+    handle = kaze_alloc(40)
+    store_i64(handle, 0)
+    store_i64(ptr_add(handle, 8), 16)
+    buckets = kaze_alloc(16 * 8)
+    store_ptr(ptr_add(handle, 16), buckets)
+    order = kaze_alloc(4 * 8)
+    store_ptr(ptr_add(handle, 24), order)
+    store_i64(ptr_add(handle, 32), 4)
+    return handle
+}
+
+kaze_map_set(handle: ptr, key: str, value: int) {
+    existing = kaze_rt_map_lookup(handle, key)
+    if existing != null {
+        store_i64(ptr_add(existing, 8), value)
+        return
+    }
+    length = load_i64(handle)
+    order_cap = load_i64(ptr_add(handle, 32))
+    if length >= order_cap {
+        new_cap = order_cap * 2
+        old_order = load_ptr(ptr_add(handle, 24))
+        new_order = kaze_alloc(new_cap * 8)
+        if length > 0 {
+            c_memcpy(new_order, old_order, length * 8)
+        }
+        store_ptr(ptr_add(handle, 24), new_order)
+        store_i64(ptr_add(handle, 32), new_cap)
+    }
+    entry = kaze_alloc(24)
+    key_copy = kaze_rt_strdup(key)
+    store_ptr(entry, str_as_ptr(key_copy))
+    store_i64(ptr_add(entry, 8), value)
+    bucket_cap = load_i64(ptr_add(handle, 8))
+    buckets = load_ptr(ptr_add(handle, 16))
+    hash = kaze_rt_map_hash(key)
+    bucket = hash & (bucket_cap - 1)
+    chain = load_ptr(ptr_add(buckets, bucket * 8))
+    store_ptr(ptr_add(entry, 16), chain)
+    store_ptr(ptr_add(buckets, bucket * 8), entry)
+    order = load_ptr(ptr_add(handle, 24))
+    store_ptr(ptr_add(order, length * 8), entry)
+    length = length + 1
+    store_i64(handle, length)
+    if length * 4 > bucket_cap * 3 {
+        kaze_rt_map_rehash(handle, bucket_cap * 2)
+    }
+}
+
+kaze_map_get(handle: ptr, key: str) int {
+    entry = kaze_rt_map_lookup(handle, key)
+    if entry == null {
+        kaze_fail("key not found")
+    }
+    return load_i64(ptr_add(entry, 8))
+}
+
+kaze_map_has(handle: ptr, key: str) int {
+    entry = kaze_rt_map_lookup(handle, key)
+    if entry != null {
+        return 1
+    }
+    return 0
+}
+
+kaze_map_len(handle: ptr) int {
+    return load_i64(handle)
+}
+
+kaze_map_keys(handle: ptr) ptr {
+    length = load_i64(handle)
+    list = kaze_list_new(length)
+    order = load_ptr(ptr_add(handle, 24))
+    i = 0
+    while i < length {
+        entry = load_ptr(ptr_add(order, i * 8))
+        key_copy = kaze_rt_strdup(ptr_as_str(load_ptr(entry)))
+        kaze_list_push(list, to_int(str_as_ptr(key_copy)))
+        i = i + 1
+    }
+    return list
+}
+
+kaze_rt_range_impl(start: int, end: int) ptr {
+    cap = end - start
+    list = kaze_list_new(cap)
+    value = start
+    while value < end {
+        kaze_list_push(list, value)
+        value = value + 1
+    }
+    return list
+}
+
+kaze_range1(end: int) ptr {
+    return kaze_rt_range_impl(0, end)
+}
+
+kaze_range2(start: int, end: int) ptr {
+    return kaze_rt_range_impl(start, end)
+}
